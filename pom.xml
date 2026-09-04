@@ -6,14 +6,15 @@
 
     <groupId>io.github.dkone-sys</groupId>
     <artifactId>magic-api-git-sync-starter</artifactId>
-    <version>1.0.0</version>
+    <version>1.2.4</version>
     <packaging>jar</packaging>
 
     <name>magic-api-git-sync-starter</name>
     <description>
         MagicAPI Git 手动同步插件：在 magic-api Web 编辑器工具栏注入"拉取"按钮，
         点击立即 git pull 并重新加载接口，免重启同步远程仓库代码。
-        依赖项目已启用 magic-api 的 git 存储（magic-api-plugin-git）。
+        支持多开发者个人凭证（HTTPS 账号/私人令牌），凭证可配置在数据库表或 yml 列表，
+        按编辑器登录用户名自动匹配。依赖项目已启用 magic-api 的 git 存储（magic-api-plugin-git）。
     </description>
 
     <url>https://github.com/dkone-sys/magic-api-git-sync-starter</url>
@@ -44,6 +45,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <magic-api.version>2.2.2</magic-api.version>
         <spring-boot.version>2.3.4.RELEASE</spring-boot.version>
+        <spring.version>5.2.9.RELEASE</spring.version>
     </properties>
 
     <dependencies>
@@ -70,6 +72,13 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-autoconfigure</artifactId>
             <version>${spring-boot.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <!-- JdbcTemplate：数据库凭证表查询（宿主项目均已具备，此处仅编译期依赖） -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-jdbc</artifactId>
+            <version>${spring.version}</version>
             <scope>provided</scope>
         </dependency>
         <dependency>
