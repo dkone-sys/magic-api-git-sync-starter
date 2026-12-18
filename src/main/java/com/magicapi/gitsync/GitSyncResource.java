@@ -18,7 +18,8 @@ import java.util.List;
  * 与官方行为的差异：
  * <ol>
  *   <li>保存/删除/重命名后是否自动提交推送由 magic-api.git-sync.auto-commit 控制（官方固定每次保存都提交推送）</li>
- *   <li>提交与推送使用触发操作的编辑器登录用户对应的个人凭证（官方固定用全局账号）</li>
+ *   <li>提交与推送使用触发操作的编辑器登录用户对应的凭证（数据库凭证表个人用户 → 默认用户 admin；关闭数据库凭证时回退全局账号）</li>
+ *   <li>提交 author 注入编辑器登录用户；提交说明只记录用户填写的提交备注，不额外拼接接口路径、作者等信息</li>
  * </ol>
  */
 public class GitSyncResource extends FileResource {
@@ -88,18 +89,20 @@ public class GitSyncResource extends FileResource {
 
     /**
      * 变更后的 git 处理：未开启自动提交时只写本地文件；
-     * 开启时以当前编辑器登录用户的个人凭证提交并推送（与官方保存行为对齐）
+     * 开启时以当前编辑器登录用户的凭证提交并推送，提交说明仅记录备注（自动提交无备注时默认“保存更新”）
      */
     private void afterChange() {
         if (!syncProperties.isAutoCommit()) {
             return;
         }
-        String editorUsername = helper.currentEditorUsername();
+        GitSyncContext.Info info = GitSyncContext.get();
+        String editorUsername = info != null && info.getEditorUsername() != null
+                ? info.getEditorUsername() : helper.currentEditorUsername();
         try {
-            helper.commitAndPush(editorUsername, "保存更新");
+            helper.commitAndPush(editorUsername, null);
         } catch (Exception e) {
             log.error("MagicAPI Git 自动提交失败", e);
-            throw new MagicAPIException("git更新失败, 请重试或尝试手动更新");
+            throw new MagicAPIException("git更新失败, 请重试或尝试手动更新：" + e.getMessage());
         }
     }
 
