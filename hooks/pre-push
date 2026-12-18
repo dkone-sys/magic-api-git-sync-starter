@@ -1,0 +1,109 @@
+#!/bin/sh
+#
+# magic-api-git-sync-starter pre-push 校验钩子
+#
+# 作用：push 前将本次待推送的 api/ 目录 .ms 接口文件发送到 magic-api 服务端校验，
+#       存在阻断级错误（语法错误 / 表或字段不存在等）时拒绝 push 并输出具体接口与原因；
+#       提示级问题（warning）不拦截 push。
+# 校验项与加载前校验对齐：脚本语法、SQL 表/字段存在性、入参校验、返回结构、SQL 拼接风险。
+#
+# 安装方式：
+#   1. 复制本脚本到本地 magic-api Git 克隆仓库的钩子目录：
+#        cp hooks/pre-push <本地克隆仓库>/.git/hooks/pre-push
+#        chmod +x <本地克隆仓库>/.git/hooks/pre-push
+#      （Windows 下 Git Bash 可直接使用；若仓库开启 core.hooksPath，请放到对应目录）
+#   2. 按实际部署修改下方校验接口地址与令牌（或通过环境变量注入）：
+#        MAGIC_GIT_SYNC_URL    如 http://127.0.0.1:9980/demo01/magic/git-sync/validate
+#        MAGIC_GIT_SYNC_TOKEN  对应 magic-api.git-sync.pre-push.token（未配置可留空）
+#
+# 说明：
+#   - 仅校验分支推送中 api/*.ms 的新增/修改文件
+#   - 服务端不可达时输出警告并允许推送（fail-open），避免服务停机阻断协作
+#   - 依赖工具：git、base64、curl（Git Bash / Linux / macOS 均自带）
+
+: "${MAGIC_GIT_SYNC_URL:=http://127.0.0.1:9980/demo01/magic/git-sync/validate}"
+: "${MAGIC_GIT_SYNC_TOKEN:=}"
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+EMPTY_TREE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+PAYLOAD_FILE=$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/magic-git-sync-payload-$$.json")
+RESPONSE_FILE="${PAYLOAD_FILE}.resp"
+trap 'rm -f "$PAYLOAD_FILE" "$RESPONSE_FILE"' EXIT
+
+FAILED=0
+
+# 读取 pre-push 标准输入：<local ref> <local sha> <remote ref> <remote sha>
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -z "$local_sha" ] && continue
+    # 仅校验分支推送
+    case "$remote_ref" in
+        refs/heads/*) ;;
+        *) continue ;;
+    esac
+    # 删除远程分支无需校验
+    if [ "$local_sha" = "$ZERO_SHA" ]; then
+        continue
+    fi
+    if [ "$remote_sha" = "$ZERO_SHA" ] || [ -z "$remote_sha" ]; then
+        BASE="$EMPTY_TREE"
+    else
+        BASE="$remote_sha"
+    fi
+    # 收集本次推送中 api/ 目录下新增/修改的 .ms 接口文件
+    CHANGED=$(git diff --name-only --diff-filter=AM "$BASE" "$local_sha" -- 'api/*.ms' 2>/dev/null)
+    [ -z "$CHANGED" ] && continue
+
+    ITEMS=""
+    for path in $CHANGED; do
+        content_b64=$(git show "$local_sha:$path" 2>/dev/null | base64 | tr -d '\r\n')
+        [ -z "$content_b64" ] && continue
+        path_b64=$(printf '%s' "$path" | base64 | tr -d '\r\n')
+        if [ -z "$ITEMS" ]; then
+            ITEMS="{\"pathBase64\":\"$path_b64\",\"contentBase64\":\"$content_b64\"}"
+        else
+            ITEMS="$ITEMS,{\"pathBase64\":\"$path_b64\",\"contentBase64\":\"$content_b64\"}"
+        fi
+    done
+    [ -z "$ITEMS" ] && continue
+
+    printf '{"files":[%s]}' "$ITEMS" > "$PAYLOAD_FILE"
+
+    echo "[magic-git-sync] 正在校验待推送接口脚本（$local_ref）..."
+    if [ -n "$MAGIC_GIT_SYNC_TOKEN" ]; then
+        curl -sS -X POST "$MAGIC_GIT_SYNC_URL" \
+            -H "Content-Type: application/json;charset=UTF-8" \
+            -H "X-Git-Sync-Token: $MAGIC_GIT_SYNC_TOKEN" \
+            --data-binary @"$PAYLOAD_FILE" -o "$RESPONSE_FILE"
+    else
+        curl -sS -X POST "$MAGIC_GIT_SYNC_URL" \
+            -H "Content-Type: application/json;charset=UTF-8" \
+            --data-binary @"$PAYLOAD_FILE" -o "$RESPONSE_FILE"
+    fi
+    CURL_STATUS=$?
+
+    if [ $CURL_STATUS -ne 0 ] || [ ! -s "$RESPONSE_FILE" ]; then
+        echo "[magic-git-sync] 警告：无法连接校验服务（$MAGIC_GIT_SYNC_URL），已跳过校验并允许推送。" >&2
+        echo "[magic-git-sync] 请确认 magic-api 服务已启动，或检查 MAGIC_GIT_SYNC_URL 配置。" >&2
+        continue
+    fi
+
+    RESPONSE=$(cat "$RESPONSE_FILE")
+    if printf '%s' "$RESPONSE" | grep -q '"pass":true'; then
+        echo "[magic-git-sync] 校验通过，继续推送。"
+    elif printf '%s' "$RESPONSE" | grep -q '"pass":false'; then
+        FAILED=1
+        echo "[magic-git-sync] 校验未通过，已拒绝 push（分支：$local_ref）。" >&2
+        echo "[magic-git-sync] 具体接口与原因：" >&2
+        printf '%s\n' "$RESPONSE" | sed 's/},{/}\n{/g; s/^/  /' >&2
+        echo "[magic-git-sync] 请修复上述问题后再 push；提示级(warnings)问题不拦截推送。" >&2
+    else
+        echo "[magic-git-sync] 警告：校验服务返回异常响应（可能需要登录鉴权或令牌不正确），已跳过校验并允许推送。" >&2
+        printf '%s\n' "$RESPONSE" | sed 's/^/  /' >&2
+    fi
+done
+
+if [ "$FAILED" -ne 0 ]; then
+    exit 1
+fi
+exit 0
