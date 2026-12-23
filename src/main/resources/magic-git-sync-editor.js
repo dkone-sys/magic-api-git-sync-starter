@@ -14,8 +14,8 @@
  *     鼠标悬停显示文字说明，操作中图标变蓝。
  *  3. 同步鉴权：复用编辑器登录态，从本地存储读取登录 token 放入 Magic-Token 请求头，
  *     与编辑器自身请求同一套校验，无需配置任何秘钥。
- *  4. 导出弹窗模糊搜索：检测到"导出"弹窗（magic-dialog）打开后，在内容区顶部自动注入搜索框，
- *     对接口、函数、分组等条目按关键词（空格分隔多个）实时过滤。
+ *  4. 导出弹窗模糊搜索：仅在原生"导出"弹窗（magic-dialog + magic-resource-choose）打开时，
+ *     于弹窗内容顶部注入搜索框，对接口/分组条目按关键词（空格分隔多个）实时过滤。
  */
 var MAGIC_EDITOR_CONFIG = {
     title: 'magic-api'
@@ -45,7 +45,6 @@ var MAGIC_EDITOR_CONFIG = {
     var lastExportScan = 0;    // 导出弹窗扫描节流（未打开弹窗时避免频繁全页扫描拖慢编辑器）
     var exportScanPending = false; // 被节流跳过时登记一次补偿扫描，防止弹窗打开后 DOM 安静导致注入丢失
     var exportMarkedEl = null;  // 已注入搜索框的弹窗实例，仍在页面上时直接跳过扫描
-    var lastExportDiag = '';    // 诊断日志去重（同样的失败原因只打一次）
     // 远程变更检测状态（远端有新提交时拉取按钮变蓝，IDEA 风格）
     var remoteState = { hasRemoteChanges: false, behind: 0, changedFiles: 0, pollInterval: 20000 };
     var statusTimer = null;     // 远程状态轮询定时器
@@ -156,7 +155,12 @@ var MAGIC_EDITOR_CONFIG = {
             + 'cursor:pointer;border-radius:3px;flex-shrink:0;vertical-align:middle;margin:0 2px}'
             + '#magic-git-sync-btn:hover,#magic-git-commit-btn:hover,#magic-git-doc-btn:hover,#magic-git-history-btn:hover{background-color:var(--main-hover-icon-background-color,#f2f3f5)}'
             // 头部右侧留出空隙：整排图标（含注入的导出/提交/拉取）左移，避免最右的拉取按钮贴边无法点击
-            + '.magic-header{box-sizing:border-box;padding-right:20px}';
+            + '.magic-header{box-sizing:border-box;padding-right:20px}'
+            // 导出弹窗搜索时临时展开被折叠的分组，保证命中项可见（清空搜索后恢复原折叠状态）
+            + '.magic-git-export-searching .magic-tree ul.hide{opacity:1!important;max-height:99999px!important}'
+            + '.magic-git-export-search-input{font-family:inherit}'
+            + '.magic-git-export-search-input:focus{border-color:var(--input-focus-color,#0784de)!important}'
+            + '.magic-git-export-search-input::placeholder{color:var(--header-default-color,#909399);opacity:.85}';
         (document.head || document.body).appendChild(styleEl);
     }
 
@@ -3098,7 +3102,7 @@ var MAGIC_EDITOR_CONFIG = {
         }
         docPanelOpen = true;
         hideTip();
-        showBusy('正在加载接口树并校验...');
+        showBusy('正在加载接口树...');
         fetch('../git-sync/doc/tree', {
             method: 'GET',
             headers: { 'Magic-Token': getMagicToken() }
@@ -3199,10 +3203,13 @@ var MAGIC_EDITOR_CONFIG = {
             + '.mg-doc-input:focus{border-color:var(--input-focus-color,#0784de)}'
             + '.mg-doc-input::placeholder{color:var(--header-default-color,#909399);opacity:.85}'
             + '.mg-doc-hint{font-size:12px;color:var(--header-default-color,#909399);margin:0 0 8px 0;flex-shrink:0}'
-            + '.mg-doc-list{flex:1;min-height:0;overflow:auto;padding:6px 10px;border-radius:2px;'
+            + '.mg-doc-list{flex:1;min-height:0;overflow:auto;padding:4px 0;border-radius:2px;'
             + 'border:1px solid var(--table-border-color,var(--main-border-color,#bdbdbd));background:transparent}'
-            + '.mg-doc-row{display:flex;align-items:center;margin:0;padding:3px 0;font-size:13px;line-height:1.5}'
-            + '.mg-doc-cb{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;margin:0 4px 0 0;vertical-align:middle}'
+            + '.mg-doc-tree,.mg-doc-children{list-style:none;margin:0;padding:0}'
+            + '.mg-doc-item{display:block}'
+            + '.mg-doc-row{display:flex;align-items:center;height:20px;line-height:20px;margin:0;padding:0 8px 0 5px;font-size:13px;white-space:nowrap;cursor:pointer}'
+            + '.mg-doc-row:hover{background:var(--tree-hover-background-color,var(--main-hover-icon-background-color,var(--button-hover-background-color,rgba(128,128,128,.12))))}'
+            + '.mg-doc-cb{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;margin:0 3px 0 0;vertical-align:middle}'
             + '.mg-doc-cb-input{display:none}'
             + '.mg-doc-cb-label{position:relative;display:inline-block;width:12px;height:12px;cursor:pointer;user-select:none;color:var(--checkbox-text-color,#fff);font-size:12px}'
             + '.mg-doc-cb-label:after{content:"";position:absolute;left:0;top:0;width:12px;height:12px;line-height:12px;text-align:center;font-size:12px;color:var(--checkbox-text-color,#fff);'
@@ -3211,10 +3218,17 @@ var MAGIC_EDITOR_CONFIG = {
             + 'border-color:var(--checkbox-selected-border-color,var(--checkbox-selected-background-color,#4F9EE3))}'
             + '.mg-doc-cb-label.mg-doc-cb-half:after{content:"\\2501";background-color:var(--checkbox-selected-background-color,#4F9EE3);'
             + 'border-color:var(--checkbox-selected-border-color,var(--checkbox-selected-background-color,#4F9EE3))}'
-            + '.mg-doc-label{color:var(--resource-label-color,var(--main-color,#303133));cursor:pointer;word-break:break-all}'
-            + '.mg-doc-group-label{font-weight:600}'
-            + '.mg-doc-warn{color:#f56c6c;font-size:12px;flex-shrink:0;cursor:help;margin-left:6px}'
-            + '.mg-doc-empty{font-size:13px;color:var(--header-default-color,#909399);padding:8px 0}'
+            + '.mg-doc-arrow{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:16px;height:16px;margin:0 2px 0 0;color:var(--tree-icon-color,var(--header-default-color,#909399))}'
+            + '.mg-doc-arrow svg{display:block;width:14px;height:14px;transition:transform .15s}'
+            + '.mg-doc-arrow-collapsed svg{transform:rotate(-90deg)}'
+            + '.mg-doc-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;margin:0 2px 0 0;color:var(--tree-icon-color,var(--header-default-color,#909399))}'
+            + '.mg-doc-icon svg{display:block;width:15px;height:15px;fill:currentColor}'
+            + '.mg-doc-root-icon{color:var(--main-icon-color,#4c7ac2)}'
+            + '.mg-doc-method{display:inline-flex;align-items:center;flex-shrink:0;margin:0 4px 0 0}'
+            + '.mg-doc-method svg{display:block;height:12px}'
+            + '.mg-doc-label{color:var(--resource-label-color,var(--main-color,#303133));cursor:pointer;white-space:nowrap}'
+            + '.mg-doc-path{color:var(--resource-span-color,var(--header-default-color,#909399));font-size:12px;margin-left:1px}'
+            + '.mg-doc-empty{font-size:13px;color:var(--header-default-color,#909399);padding:8px 10px}'
             + '.mg-doc-footer{display:flex;justify-content:flex-end;gap:10px;margin:12px 0 0 0;flex-shrink:0}'
             + '.mg-conflict-panel{padding:14px 16px;overflow:hidden}'
             + '.mg-conflict-layout{display:flex;flex:1;min-height:0;gap:12px;margin-top:10px}'
@@ -3363,21 +3377,54 @@ var MAGIC_EDITOR_CONFIG = {
 
         var hint = document.createElement('div');
         hint.className = 'mg-doc-hint';
-        hint.textContent = '勾选分组或接口导出，不选则导出全部；红色标记为校验未通过。';
+        hint.textContent = '勾选分组或接口导出，不选则导出全部。';
         box.appendChild(hint);
 
         var list = document.createElement('div');
         list.className = 'mg-doc-list';
 
-        var rootApiNodes = [];
-        var topGroupNodes = [];
+        // 以下图标与编辑器原生导出弹窗（magic-resource-choose / magic-tree）保持一致：
+        // 箭头 arrow-bottom、文件夹 list、根节点 api 与 magic-text-icon 方法文字图标
+        var ICON_ARROW = '<svg viewBox="0 0 1024 1024" aria-hidden="true"><path d="M512 693.333c-14.933 0-29.867-4.266-40.533-14.933L194.133 443.733c-27.733-23.466-29.866-64-8.533-89.6 23.467-27.733 64-29.866 89.6-8.533L512 546.133 748.8 345.6c27.733-23.467 68.267-19.2 89.6 8.533 23.467 27.734 19.2 68.267-8.533 89.6L552.533 678.4c-10.666 10.667-25.6 14.933-40.533 14.933z"/></svg>';
+        var ICON_FOLDER = '<svg viewBox="0 0 1024 1024" aria-hidden="true"><path d="M876.48 247.554H540.475l-28.019-40.447c-28.676-53.324-36.215-80.893-80.893-80.893H148.436c-44.678 0-80.894 36.215-80.894 80.893V813.81c0 44.677 36.216 80.893 80.894 80.893h728.043c44.678 0 80.894-36.216 80.894-80.893V328.448c0-44.678-36.216-80.894-80.894-80.894z"/></svg>';
+        var ICON_API = '<svg viewBox="0 0 1024 1024" aria-hidden="true"><path d="M144 160h736c25.6 0 48 22.4 48 48v92.8H96V208c0-25.6 22.4-48 48-48zm16 48v48h64v-48h-64zm112 0v48h64v-48h-64zm112 0v48h64v-48h-64zm198.4 300.8h-25.6v92.8h25.6c38.4 0 54.4-9.6 54.4-44.8 0-38.4-16-48-54.4-48zM329.6 512l-35.2 102.4H368L332.8 512z"/><path d="M96 355.2v483.2c0 19.2 12.8 32 32 32h768c19.2 0 32-12.8 32-32V355.2H96zm310.4 371.2-22.4-64H278.4L256 729.6h-64L291.2 464H368l99.2 265.6h-60.8zm185.6-80h-32v83.2h-57.6V464H592c80 0 105.6 25.6 105.6 89.6-3.2 67.2-32 92.8-105.6 92.8zm211.2 80h-57.6V460.8h57.6v265.6z"/></svg>';
+        var METHOD_STYLES = {
+            GET: ['GET', '#0cbb52'],
+            POST: ['POST', '#FFB400'],
+            DELETE: ['DEL', '#EB2013'],
+            PUT: ['PUT', '#097BED']
+        };
+
+        // 方法文字图标：与编辑器 magic-text-icon 一致（SVG <text>，宽度=字数*9，高 12）
+        function makeMethodIcon(method) {
+            var upper = String(method || 'GET').toUpperCase();
+            var style = METHOD_STYLES[upper];
+            var text = style ? style[0] : upper;
+            var color = style ? style[1] : 'var(--main-icon-color,#4c7ac2)';
+            var width = text.length * 9;
+            var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+            svg.setAttribute('width', String(width));
+            svg.setAttribute('height', '12');
+            svg.setAttribute('font-size', '10');
+            svg.setAttribute('font-weight', 'bolder');
+            svg.setAttribute('font-family', 'inherit');
+            var textEl = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+            textEl.setAttribute('x', String(width / 2));
+            textEl.setAttribute('y', '8');
+            textEl.setAttribute('fill', color);
+            textEl.setAttribute('style', 'dominant-baseline:middle;text-anchor:middle');
+            textEl.textContent = text;
+            svg.appendChild(textEl);
+            var wrap = document.createElement('span');
+            wrap.className = 'mg-doc-method';
+            wrap.appendChild(svg);
+            return wrap;
+        }
 
         // 复刻编辑器导出弹窗的 magic-checkbox 外观：隐藏原生 input + label 绘制 12px 方框，
         // 支持 未选 / 半选(─) / 选中(✔) 三态
-        function makeCheckRow(indent, labelText, onChange, warnText, isGroup) {
-            var row = document.createElement('div');
-            row.className = 'mg-doc-row';
-            row.style.paddingLeft = indent + 'px';
+        function createCheckbox(onChange) {
             cbSeq++;
             var cbId = 'mg-doc-cb-' + cbSeq;
             var wrap = document.createElement('span');
@@ -3392,28 +3439,14 @@ var MAGIC_EDITOR_CONFIG = {
             cbLabel.setAttribute('for', cbId);
             wrap.appendChild(cb);
             wrap.appendChild(cbLabel);
-            var label = document.createElement('span');
-            label.className = 'mg-doc-label' + (isGroup ? ' mg-doc-group-label' : '');
-            label.textContent = labelText;
-            label.onclick = function () { cb.click(); };
-            row.appendChild(wrap);
-            row.appendChild(label);
-            if (warnText) {
-                var warn = document.createElement('span');
-                warn.className = 'mg-doc-warn';
-                warn.textContent = '[校验不通过]';
-                warn.title = warnText;
-                row.appendChild(warn);
-            }
-            var ctrl = {
+            return {
+                el: wrap,
                 input: cb,
-                label: cbLabel,
                 setState: function (state) {
                     cb.checked = state === 'checked';
                     cbLabel.className = 'mg-doc-cb-label' + (state === 'half' ? ' mg-doc-cb-half' : '');
                 }
             };
-            return { el: row, ctrl: ctrl };
         }
 
         function lowerHay(parts) {
@@ -3424,157 +3457,248 @@ var MAGIC_EDITOR_CONFIG = {
             return text.toLowerCase();
         }
 
-        function collectApis(node, out) {
-            for (var i = 0; i < node.apis.length; i++) {
-                out.push(node.apis[i]);
-            }
-            for (var c = 0; c < node.children.length; c++) {
-                collectApis(node.children[c], out);
-            }
-            return out;
-        }
-
-        function collectGroups(node, out) {
-            out.push(node);
-            for (var c = 0; c < node.children.length; c++) {
-                collectGroups(node.children[c], out);
-            }
-            return out;
-        }
-
-        // 根据后代接口勾选情况计算分组自身状态：全选=选中(蓝底✔)，部分=半选(蓝底─)，无=未选
-        function refreshGroupSelf(node) {
-            var apis = collectApis(node, []);
-            var sel = 0;
-            for (var i = 0; i < apis.length; i++) {
-                if (selectedIds[apis[i].api.id]) {
-                    sel++;
+        function collectApiNodes(node, out) {
+            for (var i = 0; i < node.children.length; i++) {
+                var child = node.children[i];
+                if (child.kind === 'api') {
+                    out.push(child);
+                } else {
+                    collectApiNodes(child, out);
                 }
             }
-            if (apis.length > 0 && sel === apis.length) {
-                selectedGroups[node.group.id] = true;
+            return out;
+        }
+
+        function collectGroupNodes(node, out) {
+            for (var i = 0; i < node.children.length; i++) {
+                var child = node.children[i];
+                if (child.kind === 'group') {
+                    out.push(child);
+                    collectGroupNodes(child, out);
+                }
+            }
+            return out;
+        }
+
+        // 分组/根节点三态：后代接口全选=选中(蓝底✔)，部分=半选(蓝底─)，0=未选；仅全选的分组记入 groupIds
+        function refreshNodeState(node) {
+            if (node.kind === 'api') {
+                node.ctrl.setState(selectedIds[node.api.id] ? 'checked' : 'unchecked');
+                return;
+            }
+            var apiNodes = collectApiNodes(node, []);
+            var selected = 0;
+            for (var i = 0; i < apiNodes.length; i++) {
+                if (selectedIds[apiNodes[i].api.id]) {
+                    selected++;
+                }
+            }
+            if (apiNodes.length > 0 && selected === apiNodes.length) {
                 node.ctrl.setState('checked');
-            } else if (sel === 0) {
-                delete selectedGroups[node.group.id];
-                node.ctrl.setState('unchecked');
+                if (node.kind === 'group') {
+                    selectedGroups[node.group.id] = true;
+                }
             } else {
-                delete selectedGroups[node.group.id];
-                node.ctrl.setState('half');
+                node.ctrl.setState(selected === 0 ? 'unchecked' : 'half');
+                if (node.kind === 'group') {
+                    delete selectedGroups[node.group.id];
+                }
             }
         }
 
         function syncAncestors(node) {
-            var cur = node;
+            var cur = node ? node.parent : null;
             while (cur) {
-                refreshGroupSelf(cur);
+                refreshNodeState(cur);
                 cur = cur.parent;
             }
         }
 
-        // 分组勾选/取消：父子联动，递归作用于全部子分组与接口
-        function toggleGroup(node, checked) {
-            var apis = collectApis(node, []);
-            var groups = collectGroups(node, []);
-            for (var i = 0; i < apis.length; i++) {
+        // 勾选/取消：分组/根节点递归作用于全部后代接口与子分组，再向上刷新祖先三态
+        function toggleNode(node, checked) {
+            if (node.kind === 'api') {
                 if (checked) {
-                    selectedIds[apis[i].api.id] = true;
+                    selectedIds[node.api.id] = true;
                 } else {
-                    delete selectedIds[apis[i].api.id];
+                    delete selectedIds[node.api.id];
                 }
-                apis[i].ctrl.setState(checked ? 'checked' : 'unchecked');
+                node.ctrl.setState(checked ? 'checked' : 'unchecked');
+                syncAncestors(node);
+                return;
             }
-            for (var g = 0; g < groups.length; g++) {
+            var apiNodes = collectApiNodes(node, []);
+            for (var i = 0; i < apiNodes.length; i++) {
                 if (checked) {
-                    selectedGroups[groups[g].group.id] = true;
+                    selectedIds[apiNodes[i].api.id] = true;
                 } else {
-                    delete selectedGroups[groups[g].group.id];
+                    delete selectedIds[apiNodes[i].api.id];
                 }
-                groups[g].ctrl.setState(checked ? 'checked' : 'unchecked');
+                apiNodes[i].ctrl.setState(checked ? 'checked' : 'unchecked');
             }
-            if (node.parent) {
-                syncAncestors(node.parent);
+            var groupNodes = collectGroupNodes(node, []);
+            for (var g = 0; g < groupNodes.length; g++) {
+                if (checked) {
+                    selectedGroups[groupNodes[g].group.id] = true;
+                } else {
+                    delete selectedGroups[groupNodes[g].group.id];
+                }
+                groupNodes[g].ctrl.setState(checked ? 'checked' : 'unchecked');
             }
+            node.ctrl.setState(checked ? 'checked' : 'unchecked');
+            if (node.kind === 'group') {
+                if (checked) {
+                    selectedGroups[node.group.id] = true;
+                } else {
+                    delete selectedGroups[node.group.id];
+                }
+            }
+            syncAncestors(node);
         }
 
-        function renderApiRows(apis, indent, parentEl, parentGroup) {
-            var nodes = [];
-            if (!apis) {
-                return nodes;
-            }
-            for (var i = 0; i < apis.length; i++) {
-                (function (api) {
-                    var text = '[' + (api.method || 'GET') + '] ' + (api.url || api.path || '') + '  ' + (api.name || '');
-                    var parts = makeCheckRow(indent, text, function (checked) {
-                        if (checked) {
-                            selectedIds[api.id] = true;
-                        } else {
-                            delete selectedIds[api.id];
-                        }
-                        if (parentGroup) {
-                            syncAncestors(parentGroup);
-                        }
-                    }, api.valid === false ? (api.message || '校验不通过') : '', false);
-                    parentEl.appendChild(parts.el);
-                    nodes.push({
-                        api: api,
-                        el: parts.el,
-                        ctrl: parts.ctrl,
-                        hay: lowerHay([api.method, api.url, api.path, api.name])
-                    });
-                })(apis[i]);
-            }
-            return nodes;
-        }
-
-        function renderGroup(group, depth, parentEl, parentGroup) {
-            if (!group) {
-                return null;
-            }
-            var indent = depth * 16;
-            var wrap = document.createElement('div');
-            wrap.className = 'mg-doc-group';
-            parentEl.appendChild(wrap);
-            var count = group.apis ? group.apis.length : 0;
+        // 复刻原生 magic-tree 节点：勾选框 + 折叠箭头 + 图标 + 标签 + 路径，分组可展开/折叠
+        function makeNode(kind, opts) {
             var node = {
-                group: group,
-                parent: parentGroup || null,
-                hay: lowerHay([group.name, group.path]),
-                wrap: wrap,
+                kind: kind,
+                depth: opts.depth,
+                group: opts.group || null,
+                api: opts.api || null,
+                parent: opts.parent || null,
+                hay: opts.hay || '',
+                opened: true,
+                children: [],
+                el: null,
                 row: null,
-                ctrl: null,
-                apis: [],
-                children: []
+                childrenEl: null,
+                arrow: null,
+                ctrl: null
             };
-            var parts = makeCheckRow(indent, '分组：' + (group.name || '')
-                + (group.path ? '（' + group.path + '）' : '') + ' · ' + count + ' 个接口',
-                function (checked) { toggleGroup(node, checked); }, null, true);
-            node.row = parts.el;
-            node.ctrl = parts.ctrl;
-            wrap.appendChild(node.row);
-            node.apis = renderApiRows(group.apis, indent + 18, wrap, node);
-            if (group.children) {
-                for (var i = 0; i < group.children.length; i++) {
-                    var childNode = renderGroup(group.children[i], depth + 1, wrap, node);
-                    if (childNode) {
-                        node.children.push(childNode);
-                    }
-                }
+            var li = document.createElement('li');
+            li.className = 'mg-doc-item';
+            var row = document.createElement('div');
+            row.className = 'mg-doc-row';
+            row.style.paddingLeft = (opts.depth * 17 + 5) + 'px';
+            var ctrl = createCheckbox(function (checked) {
+                toggleNode(node, checked);
+            });
+            node.ctrl = ctrl;
+            row.appendChild(ctrl.el);
+            if (kind === 'api') {
+                row.appendChild(makeMethodIcon(opts.api && opts.api.method));
+            } else {
+                var arrow = document.createElement('span');
+                arrow.className = 'mg-doc-arrow';
+                arrow.innerHTML = ICON_ARROW;
+                arrow.onclick = function (e) {
+                    e.stopPropagation();
+                    node.opened = !node.opened;
+                    applyOpenState(rootNode, searchActive);
+                };
+                node.arrow = arrow;
+                row.appendChild(arrow);
+                var icon = document.createElement('span');
+                icon.className = 'mg-doc-icon' + (kind === 'root' ? ' mg-doc-root-icon' : '');
+                icon.innerHTML = kind === 'root' ? ICON_API : ICON_FOLDER;
+                row.appendChild(icon);
             }
-            if (!parentGroup) {
-                topGroupNodes.push(node);
+            var label = document.createElement('span');
+            label.className = 'mg-doc-label';
+            label.textContent = opts.labelText || '';
+            row.appendChild(label);
+            if (kind === 'api' && opts.path) {
+                var pathSpan = document.createElement('span');
+                pathSpan.className = 'mg-doc-path';
+                pathSpan.textContent = '(' + opts.path + ')';
+                row.appendChild(pathSpan);
+            }
+            row.onclick = function (e) {
+                if (e.target && e.target.closest && e.target.closest('.mg-doc-cb')) {
+                    return;
+                }
+                ctrl.input.click();
+            };
+            li.appendChild(row);
+            node.el = li;
+            node.row = row;
+            if (kind !== 'api') {
+                var childrenEl = document.createElement('ul');
+                childrenEl.className = 'mg-doc-children';
+                li.appendChild(childrenEl);
+                node.childrenEl = childrenEl;
             }
             return node;
         }
 
-        if (tree.rootApis && tree.rootApis.length) {
-            rootApiNodes = renderApiRows(tree.rootApis, 0, list, null);
-        }
-        if (tree.groups) {
-            for (var g = 0; g < tree.groups.length; g++) {
-                renderGroup(tree.groups[g], 0, list, null);
+        function applyOpenState(node, expandAll) {
+            if (!node) {
+                return;
+            }
+            var open = node.opened || expandAll;
+            if (node.arrow) {
+                node.arrow.className = 'mg-doc-arrow' + (open ? '' : ' mg-doc-arrow-collapsed');
+            }
+            if (node.childrenEl) {
+                node.childrenEl.style.display = open ? '' : 'none';
+            }
+            for (var i = 0; i < node.children.length; i++) {
+                applyOpenState(node.children[i], expandAll);
             }
         }
-        if (!rootApiNodes.length && !topGroupNodes.length) {
+
+        function appendApiNodes(parentNode, apis) {
+            if (!apis) {
+                return;
+            }
+            for (var i = 0; i < apis.length; i++) {
+                var api = apis[i];
+                var apiNode = makeNode('api', {
+                    depth: parentNode.depth + 1,
+                    parent: parentNode,
+                    api: api,
+                    hay: lowerHay([api.method, api.url || '', api.path || '', api.name || '']),
+                    labelText: api.name || '',
+                    path: api.url || api.path || ''
+                });
+                parentNode.children.push(apiNode);
+                parentNode.childrenEl.appendChild(apiNode.el);
+            }
+        }
+
+        function appendGroupNode(parentNode, group) {
+            if (!group) {
+                return;
+            }
+            var groupNode = makeNode('group', {
+                depth: parentNode.depth + 1,
+                parent: parentNode,
+                group: group,
+                hay: lowerHay([group.name, group.path || '']),
+                labelText: group.name || ''
+            });
+            parentNode.children.push(groupNode);
+            parentNode.childrenEl.appendChild(groupNode.el);
+            appendApiNodes(groupNode, group.apis);
+            if (group.children) {
+                for (var i = 0; i < group.children.length; i++) {
+                    appendGroupNode(groupNode, group.children[i]);
+                }
+            }
+        }
+
+        // 根节点「接口」（与编辑器导出弹窗的 api-root 一致），下挂节点接口与分组树
+        var rootNode = makeNode('root', { depth: 0, parent: null, labelText: '接口' });
+        appendApiNodes(rootNode, tree.rootApis);
+        if (tree.groups) {
+            for (var gi = 0; gi < tree.groups.length; gi++) {
+                appendGroupNode(rootNode, tree.groups[gi]);
+            }
+        }
+        var treeEl = document.createElement('ul');
+        treeEl.className = 'mg-doc-tree';
+        if (rootNode.children.length > 0) {
+            treeEl.appendChild(rootNode.el);
+        }
+        list.appendChild(treeEl);
+        if (rootNode.children.length === 0) {
             var none = document.createElement('div');
             none.className = 'mg-doc-empty';
             none.textContent = '暂无可导出的接口';
@@ -3586,12 +3710,15 @@ var MAGIC_EDITOR_CONFIG = {
         emptyTip.style.display = 'none';
         list.appendChild(emptyTip);
         box.appendChild(list);
+        applyOpenState(rootNode, false);
 
+        var searchActive = false;
         // 模糊搜索：空格分隔多个关键词，全部命中才显示（不区分大小写）；
-        // 分组自身命中时其下接口与子分组全部显示，否则仅显示命中项及其祖先分组
+        // 分组自身命中时其下接口与子分组全部显示，否则仅显示命中项及其祖先分组；搜索时自动展开命中分支
         function applyFilter() {
             var raw = (searchInput.value || '').replace(/^\s+|\s+$/g, '').toLowerCase();
             var parts = raw ? raw.split(/\s+/) : [];
+            searchActive = parts.length > 0;
             function match(hay) {
                 for (var i = 0; i < parts.length; i++) {
                     if (hay.indexOf(parts[i]) === -1) {
@@ -3600,42 +3727,24 @@ var MAGIC_EDITOR_CONFIG = {
                 }
                 return true;
             }
-            function setShow(el, show) {
-                el.style.display = show ? '' : 'none';
+            if (rootNode.children.length === 0) {
+                emptyTip.style.display = 'none';
+                return;
             }
-            var anyVisible = false;
-            for (var r = 0; r < rootApiNodes.length; r++) {
-                var showRoot = parts.length === 0 || match(rootApiNodes[r].hay);
-                setShow(rootApiNodes[r].el, showRoot);
-                if (showRoot) {
-                    anyVisible = true;
-                }
-            }
-            function filterGroup(node, inheritedMatch) {
-                var selfMatch = inheritedMatch || parts.length === 0 || match(node.hay);
-                var hasVisible = false;
-                for (var i = 0; i < node.apis.length; i++) {
-                    var showApi = selfMatch || match(node.apis[i].hay);
-                    setShow(node.apis[i].el, showApi);
-                    if (showApi) {
-                        hasVisible = true;
+            function filterNode(node, inheritedMatch) {
+                var ownMatch = node.kind !== 'root'
+                    && (inheritedMatch || !searchActive || match(node.hay));
+                var show = ownMatch;
+                for (var i = 0; i < node.children.length; i++) {
+                    if (filterNode(node.children[i], ownMatch)) {
+                        show = true;
                     }
                 }
-                for (var c = 0; c < node.children.length; c++) {
-                    if (filterGroup(node.children[c], selfMatch)) {
-                        hasVisible = true;
-                    }
-                }
-                var showGroup = selfMatch || hasVisible;
-                setShow(node.row, showGroup);
-                setShow(node.wrap, showGroup);
-                return showGroup;
+                node.el.style.display = show ? '' : 'none';
+                return show;
             }
-            for (var gi = 0; gi < topGroupNodes.length; gi++) {
-                if (filterGroup(topGroupNodes[gi], false)) {
-                    anyVisible = true;
-                }
-            }
+            var anyVisible = filterNode(rootNode, false);
+            applyOpenState(rootNode, searchActive);
             emptyTip.style.display = anyVisible ? 'none' : '';
         }
         searchInput.oninput = applyFilter;
@@ -4813,212 +4922,167 @@ var MAGIC_EDITOR_CONFIG = {
     }
 
     // ===================== 导出弹窗模糊搜索 =====================
-    // 编辑器为自研 magic-* 组件（非 Element UI）：导出弹窗 = magic-dialog，条目列表 = magic-resource-choose，
-    // 复选框 = magic-checkbox（内部原生 input 被 CSS 隐藏，宽高为 0）。
-    // 因此可见性判定必须看 .magic-checkbox 容器而非 input 本身——这是此前版本扫不到任何复选框的根因。
+    // 仅作用于编辑器原生「导出」弹窗（.magic-dialog 且标题含 导出/Export），
+    // 通过 .magic-resource-choose 定位资源树并插入搜索框；推送等其它弹窗不受影响。
     function tryEnhanceExportDialog() {
-        // 已注入且搜索框还活着时无需再扫；若 Vue 重渲染把搜索框清掉了，恢复扫描自动补注入。
-        // 未打开弹窗时扫描限频 1 秒一次，避免拖慢 Monaco 编辑器。
         if (exportMarkedEl && document.body.contains(exportMarkedEl)
             && exportMarkedEl.querySelector('.magic-git-export-search')) {
             return;
         }
-        // 节流窗口缩短为 300ms：弹窗打开时能近乎即时注入；未开弹窗时全页扫描本身很快（无复选框），开销可控。
-        // 被节流跳过时登记补偿扫描，保证最迟在节流窗口结束后一定执行，不依赖后续 DOM 变更。
-        var now = Date.now();
+        var now = new Date().getTime();
         if (now - lastExportScan < 300) {
             if (!exportScanPending) {
                 exportScanPending = true;
                 setTimeout(function () {
                     exportScanPending = false;
                     tryEnhanceExportDialog();
-                }, 300 - (now - lastExportScan) + 20);
+                }, 320);
             }
             return;
         }
         lastExportScan = now;
-        var cbs = document.querySelectorAll('input[type="checkbox"]');
-        var visibleCount = 0;
-        for (var i = 0; i < cbs.length; i++) {
-            var cb = cbs[i];
-            // 本插件自建的导出文档面板自带模糊搜索，不参与原生导出弹窗的搜索注入
-            if (cb.closest('.magic-git-doc-panel')) {
+        var chooses = document.querySelectorAll('.magic-dialog .magic-resource-choose');
+        for (var i = 0; i < chooses.length; i++) {
+            var choose = chooses[i];
+            var dialog = choose.closest ? choose.closest('.magic-dialog') : null;
+            if (!dialog || !elVisible(dialog)) {
                 continue;
             }
-            // magic-checkbox 把原生 input 隐藏（宽高为 0），可见性以容器为准；其他场景退回 input 自身
-            var holder = cb.closest('.magic-checkbox') || cb;
-            if (!elVisible(holder)) {
+            var header = dialog.querySelector('.magic-dialog-header');
+            var titleText = header ? (header.textContent || '') : '';
+            if (!/导出|export/i.test(titleText)) {
                 continue;
             }
-            visibleCount++;
-            var dialog = exportDialogFromCheckbox(cb);
-            if (dialog && !dialog.querySelector('.magic-git-export-search')) {
+            if (!dialog.querySelector('.magic-git-export-search')) {
                 injectExportSearch(dialog);
-                return;
             }
-        }
-        // 页面上明明有可见复选框却没定位到弹窗时输出诊断日志，便于排查（同一原因只打一次）
-        if (visibleCount > 0) {
-            var msg = '[git-sync] 未定位到导出弹窗：可见复选框=' + visibleCount + ' 个';
-            if (lastExportDiag !== msg) {
-                lastExportDiag = msg;
-                console.warn(msg);
-            }
+            return;
         }
     }
 
-    // 从复选框向上寻找导出弹窗容器：优先最近的 magic-dialog；
-    // 兜底取最深的"小于视口且含≥2个复选框"的祖先，优先选含"导出"字样者（标题/底部按钮都在其中）。
-    function exportDialogFromCheckbox(cb) {
-        var md = cb.closest('.magic-dialog');
-        if (md && window.getComputedStyle(md).display !== 'none') {
-            return md;
-        }
-        var el = cb.parentElement;
-        var best = null;
-        var fallback = null;
-        while (el && el !== document.body) {
-            var r = el.getBoundingClientRect();
-            var smallerThanViewport = r.width < window.innerWidth && r.height < window.innerHeight;
-            var hasList = el.querySelectorAll('input[type="checkbox"]').length >= 2;
-            if (smallerThanViewport && hasList) {
-                if ((el.textContent || '').indexOf('导出') !== -1) {
-                    if (!best) {
-                        best = el;
-                    }
-                } else if (!fallback) {
-                    fallback = el;
-                }
-            }
-            el = el.parentElement;
-        }
-        var picked = best || fallback;
-        if (picked && window.getComputedStyle(picked).display !== 'none') {
-            return picked;
-        }
-        return null;
+    function splitKeywords(value) {
+        var raw = String(value == null ? '' : value).replace(/^\s+|\s+$/g, '').toLowerCase();
+        return raw ? raw.split(/\s+/) : [];
     }
 
     function injectExportSearch(dialog) {
         exportMarkedEl = dialog;
-        // 插在内容区最顶部：优先进 magic-resource-choose（条目列表容器）顶部，
-        // 即弹窗标题正下方、列表正上方位置（用户要求：导出页面最上面）
-        var host = dialog.querySelector('.magic-resource-choose') || dialog;
+        var body = dialog.querySelector('.magic-dialog-body') || dialog;
+        var choose = dialog.querySelector('.magic-resource-choose');
         var wrap = document.createElement('div');
         wrap.className = 'magic-git-export-search';
-        wrap.style.cssText = 'padding:4px 8px;';
-        // 读取弹窗内容区的实际背景色，让搜索框背景与整体一致
-        var dialogBg = window.getComputedStyle(dialog).backgroundColor || '';
-        var hostBg = window.getComputedStyle(host).backgroundColor || '';
-        var bgColor = hostBg && hostBg !== 'rgba(0, 0, 0, 0)' ? hostBg : (dialogBg && dialogBg !== 'rgba(0, 0, 0, 0)' ? dialogBg : 'transparent');
-        // 根据背景明暗自动切换文字颜色：深色背景用浅色字，浅色背景用深色字
-        var bgMatch = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(bgColor);
-        var luminance = bgMatch ? (parseInt(bgMatch[1]) * 299 + parseInt(bgMatch[2]) * 587 + parseInt(bgMatch[3]) * 114) / 1000 : 128;
-        var textColor = luminance < 128 ? '#e8eaed' : '#303133';
+        wrap.style.cssText = 'padding:6px 8px 0 8px;flex-shrink:0';
         var input = document.createElement('input');
         input.type = 'text';
+        input.className = 'magic-git-export-search-input';
         input.placeholder = '搜索接口 / 函数 / 分组（空格分隔多关键词）';
-        input.style.cssText = 'width:100%;box-sizing:border-box;padding:5px 8px;font-size:12px;'
-            + 'border:1px solid #dcdfe6;border-radius:4px;outline:none;'
-            + 'background-color:' + bgColor + ';color:' + textColor + ';';
-        input.oninput = function () { filterExportRows(dialog, input.value); };
+        input.style.cssText = 'width:100%;height:26px;line-height:26px;box-sizing:border-box;padding:0 8px;margin:0;'
+            + 'font-size:12px;outline:none;'
+            + 'border:1px solid var(--input-border-color,#bdbdbd);border-radius:var(--input-border-radius,2px);'
+            + 'background:var(--input-background-color,#fff);color:var(--main-color,#303133)';
+        input.oninput = function () {
+            filterExportRows(dialog, input.value);
+        };
+        var empty = document.createElement('div');
+        empty.className = 'magic-git-export-empty';
+        empty.textContent = '未找到匹配的接口或分组';
+        empty.style.cssText = 'display:none;padding:8px 4px;font-size:12px;color:var(--header-default-color,#909399)';
         wrap.appendChild(input);
-        host.insertBefore(wrap, host.firstChild);
-        console.log('[git-sync] 导出弹窗搜索框已注入，容器: ' + (host.className || host.tagName));
+        wrap.appendChild(empty);
+        if (choose && choose.parentElement === body) {
+            body.insertBefore(wrap, choose);
+        } else {
+            body.insertBefore(wrap, body.firstChild);
+        }
     }
 
-    // 定位复选框所在的整行：优先树节点 li；否则向上爬到宽度足够的块级行；
-    // 若爬到含多个复选框的容器（分组外壳）则退回原行，避免误隐藏整组
-    function exportRowOf(cb, dialog) {
-        var li = cb.closest('li');
-        if (li && dialog.contains(li)) {
-            return li;
+    // 过滤导出弹窗内的资源树：命中项及其祖先分组可见；
+    // 分组被折叠时先点箭头展开（原生树折叠的分组不渲染子节点）
+    function filterExportRows(dialog, keyword) {
+        dialog.__mgExportKeyword = keyword;
+        if (dialog.__mgExportBusy) {
+            return;
         }
-        var start = cb.closest('label') || cb.closest('.magic-checkbox') || cb.parentElement;
-        var row = start;
-        var guard = 0;
-        while (row && row !== dialog && guard < 3) {
-            if (row.offsetWidth >= dialog.offsetWidth * 0.5) {
-                break;
-            }
-            row = row.parentElement;
-            guard++;
+        var tree = dialog.querySelector('.magic-tree');
+        if (!tree) {
+            return;
         }
-        if (row && row !== start && row.querySelectorAll('input[type="checkbox"]').length > 1) {
-            row = start;
+        var parts = splitKeywords(dialog.__mgExportKeyword);
+        var empty = dialog.querySelector('.magic-git-export-empty');
+        if (!parts.length) {
+            dialog.classList.remove('magic-git-export-searching');
+            var all = tree.querySelectorAll('li');
+            for (var i = 0; i < all.length; i++) {
+                all[i].style.display = '';
+            }
+            if (empty) {
+                empty.style.display = 'none';
+            }
+            return;
         }
-        return row;
-    }
-
-    // 过滤：空格分隔的关键词必须全部命中（不区分大小写的子串匹配）；清空搜索恢复全部显示。
-    // 树形列表（含分组，magic-tree 的 li 节点）时按树节点过滤：自身或任一后代条目命中即显示，
-    // 否则隐藏整个节点；非树形结构时退化为按行隐藏。
-    function filterExportRows(dialog, kw) {
-        var parts = (kw || '').toLowerCase().split(/\s+/);
-        var active = [];
-        for (var s = 0; s < parts.length; s++) {
-            if (parts[s]) {
-                active.push(parts[s]);
+        var arrows = tree.querySelectorAll('.magic-tree-item .magic-icon-arrow-right');
+        if (arrows.length > 0) {
+            dialog.__mgExportBusy = true;
+            for (var a = 0; a < arrows.length; a++) {
+                var arrowEl = arrows[a].parentElement || arrows[a];
+                arrowEl.dispatchEvent(new MouseEvent('click', { bubbles: false, cancelable: true }));
+            }
+            // 展开由 Vue 异步重渲染，稍后处理嵌套折叠分组并应用过滤
+            setTimeout(function () {
+                dialog.__mgExportBusy = false;
+                if (document.body.contains(dialog)) {
+                    filterExportRows(dialog, dialog.__mgExportKeyword || '');
+                }
+            }, 30);
+            return;
+        }
+        dialog.classList.add('magic-git-export-searching');
+        var items = tree.querySelectorAll('li');
+        var visible = [];
+        function markVisible(li) {
+            var cur = li;
+            while (cur && cur.tagName === 'LI') {
+                if (visible.indexOf(cur) === -1) {
+                    visible.push(cur);
+                }
+                cur = cur.parentElement ? cur.parentElement.closest('li') : null;
             }
         }
-        var cbs = dialog.querySelectorAll('input[type="checkbox"]');
-        var matchedRows = [];
-        for (var i = 0; i < cbs.length; i++) {
-            var row = exportRowOf(cbs[i], dialog);
-            if (!row || matchedRows.indexOf(row) !== -1) {
-                continue;
-            }
-            if (active.length === 0) {
-                row.style.display = '';
-                continue;
-            }
-            var text = (row.textContent || '').toLowerCase();
-            var match = true;
-            for (var k = 0; k < active.length; k++) {
-                if (text.indexOf(active[k]) === -1) {
-                    match = false;
+        for (var j = 0; j < items.length; j++) {
+            var li = items[j];
+            var rowEl = null;
+            for (var k = 0; k < li.children.length; k++) {
+                var ch = li.children[k];
+                if (ch.classList && ch.classList.contains('magic-tree-item')) {
+                    rowEl = ch;
                     break;
                 }
             }
-            if (match) {
-                matchedRows.push(row);
+            if (!rowEl) {
+                continue;
             }
-        }
-        if (active.length === 0) {
-            // 清空搜索：恢复被本功能隐藏的节点（只动内联 display，不干扰折叠状态）
-            var lis = dialog.querySelectorAll('li[style*="display: none"], li[style*="display:none"]');
-            for (var h = 0; h < lis.length; h++) {
-                lis[h].style.display = '';
-            }
-            return;
-        }
-        var treeNodes = dialog.querySelectorAll('li');
-        if (treeNodes.length === 0) {
-            // 非树形结构：未命中的行直接隐藏（命中的行已在上面保持显示）
-            for (var r2 = 0; r2 < cbs.length; r2++) {
-                var row2 = exportRowOf(cbs[r2], dialog);
-                if (row2 && matchedRows.indexOf(row2) === -1) {
-                    row2.style.display = 'none';
+            var hay = (rowEl.textContent || '').toLowerCase();
+            var hit = true;
+            for (var p = 0; p < parts.length; p++) {
+                if (hay.indexOf(parts[p]) === -1) {
+                    hit = false;
+                    break;
                 }
             }
-            return;
-        }
-        // 命中的行：自身及所有祖先节点标记为"有命中"，并保证可见；未标记的节点整体隐藏（含折叠的分组）
-        var matchedSet = [];
-        for (var m = 0; m < matchedRows.length; m++) {
-            var node = matchedRows[m];
-            while (node && dialog.contains(node) && matchedSet.indexOf(node) === -1) {
-                matchedSet.push(node);
-                node = node.parentElement ? node.parentElement.closest('li') : null;
+            if (hit) {
+                markVisible(li);
             }
         }
-        for (var n = 0; n < treeNodes.length; n++) {
-            treeNodes[n].style.display = matchedSet.indexOf(treeNodes[n]) !== -1 ? '' : 'none';
+        for (var x = 0; x < items.length; x++) {
+            items[x].style.display = visible.indexOf(items[x]) === -1 ? 'none' : '';
+        }
+        if (empty) {
+            empty.style.display = visible.length ? 'none' : '';
         }
     }
 
     // ===================== 启动 =====================
-    // 延迟首次注入，等编辑器把工具栏渲染出来；顺带检测已打开的导出弹窗（页面刚加载就有弹窗的极端情况）
+    // 延迟首次注入，等编辑器把工具栏渲染出来
     setTimeout(function () {
         ensureInjected();
         tryEnhanceExportDialog();
@@ -5039,7 +5103,7 @@ var MAGIC_EDITOR_CONFIG = {
         }
         obTimer = setTimeout(function () {
             obTimer = null;
-            // 工具栏按钮丢失时补挂；同时检测是否有新打开的"导出"弹窗需要注入搜索框
+            // 工具栏按钮丢失时补挂；同时检测新打开的导出弹窗并注入搜索框
             if (!(btn && btn.parentElement && commitBtn && commitBtn.parentElement && docBtn && docBtn.parentElement
                 && historyBtn && historyBtn.parentElement)) {
                 ensureInjected();

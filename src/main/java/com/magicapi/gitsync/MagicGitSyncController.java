@@ -35,7 +35,7 @@ import java.util.Map;
  *   <li>GET /magic/git-sync/history/commit：提交详情与文件版本内容（差异预览）</li>
  *   <li>POST /magic/git-sync/rollback：代码回退到指定提交（单文件或全量，生成新提交，不改写历史）</li>
  *   <li>POST /magic/git-sync/credential/refresh：刷新数据库凭证缓存</li>
- *   <li>GET /magic/git-sync/doc/tree：导出文档可选接口树（含轻量校验标记）</li>
+ *   <li>GET /magic/git-sync/doc/tree：导出文档可选接口树（仅接口与分组，不做脚本校验）</li>
  *   <li>POST /magic/git-sync/doc/export：按勾选/前缀/分组导出 Markdown 文档</li>
  *   <li>POST /magic/git-sync/validate：pre-push 钩子校验（语法/表字段/入参校验/返回结构/SQL 拼接）</li>
  * </ul>

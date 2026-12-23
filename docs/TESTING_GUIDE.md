@@ -39,7 +39,7 @@
 - 编辑器：`http://localhost:9980/demo01/magic/web/index.html`
 - pre-push 校验接口：`http://127.0.0.1:9980/demo01/magic/git-sync/validate`
 - 测试 Git 仓库示例：`https://gitee.com/<owner>/<test-repo>.git`（以团队实际分配的测试仓库为准，分支 `master`）
-- 服务端本地克隆目录（Git 存储模式固定默认值）：Windows `D:\data\magic-api`；Linux `/data/magic-api`（主要用于观察 `git log`，不要随意手动改动）
+- 服务端本地克隆目录（默认值，可用 `magic-api.resource.location` 覆盖）：Windows 当前盘符根目录 `\data\magic-api`（如 `D:\data\magic-api`）；Linux `/data/magic-api`（主要用于观察 `git log`，不要随意手动改动）
 
 ---
 
@@ -431,7 +431,7 @@ MAGIC_GIT_SYNC_TOKEN="<与服务端 pre-push.token 一致的共享令牌>"
 | CRED-12（P1） | 明文行未配密钥的提示 | 1) 确保未配置 `token-encrypt-key`；2) 使用明文令牌行 `alice` 首次提交或登录相关操作；3) 查看日志 | 明文令牌正常使用，不因未配密钥失败；首次使用日志提示一次“未配置 token-encrypt-key，凭证令牌按明文处理（建议配置并加密存储）”，之后不重复刷屏 |
 | CRED-13（P2） | 数据库查询异常容错 | 1) 临时重命名凭证表（或让表不可访问）后清缓存/重启；2) 尝试 Web 登录与 Git 提交/拉取；3) 恢复表名 | Web 登录跳过数据库校验并回退内置账号校验（若内置账号可用仍可登录）；Git 凭证查询异常记录 WARN“查询凭证表失败，回退默认用户账号”，因表整体不可用默认用户 admin 同样查不到，插件提示“请先去配置用户”（不静默降级全局账号）；恢复表名后下次操作立即恢复正常（查询异常不缓存） |
 | CRED-14（P0） | 日志安全审计检查 | 1) 汇总执行 CRED 用例期间的应用日志（含 INFO/WARN/ERROR）；2) 搜索测试令牌明文、`enc:v1:` 密文、`web_password` 值、测试密码 | 日志中不得出现任何令牌明文/密文或密码值；只出现凭证来源（db/default/global）、编辑器用户名、Git 账号、用户名等必要信息；如果发现打印令牌或密码，记为高优先级缺陷 |
-| CRED-15（P2） | 建议取消宿主硬编码账号验收（代码级/配置检查） | 1) 检查宿主 `CustomAuthorizationInterceptor`；2) 与团队确认是否已在测试/生产取消硬编码账号；3) 若取消，验证数据库 accounts 仍可登录、`admin` 不可登录 | 文档/配置已明确建议取消硬编码账号（至少生产环境不保留默认密码）；取消后数据库 `web_password` 账号可正常登录，内置账号失效；插件 Git 凭证功能不受影响 |
+| CRED-15（P2） | 硬编码账号与数据库凭证并存验收（代码级/配置检查） | 1) 检查宿主 `CustomAuthorizationInterceptor` 是否按“先校验凭证表 `web_password`，再校验硬编码账号”实现；2) 使用内置硬编码账号登录；3) 使用凭证表 `web_password` 账号登录；4) 若团队选择删除硬编码账号，重复步骤 3 | 硬编码账号与数据库 `web_password` 账号并存，两者均可登录（硬编码账号可保留，不强制取消）；删除硬编码账号后数据库账号仍可正常登录、内置账号失效；生产环境建议不要保留默认密码；插件 Git 凭证功能不受影响 |
 | CRED-16（P0） | 缺少默认用户 admin 提示“请先去配置用户” | 1) 临时将凭证表 `admin` 行禁用（`enabled=0`）或清空 `git_username/git_token`，也可直接删除该行；2) 刷新凭证缓存；3) `alice`（个人凭证有效）提交接口；4) 退出后用未命中个人凭证的账号（如仅 Web 登录账号）或宿主内置未入表账号提交/拉取，并观察前端提示与日志；5) 恢复 `admin` 行后不刷新缓存/不重启，再次操作；6) 若有启动/克隆场景，可在 admin 行缺失时重启观察 | 步骤 3：`alice` 个人凭证有效时不受影响，正常提交推送；步骤 4：操作失败并返回/提示“请先去配置用户，数据库凭证表 ... 中不存在可用的默认用户[admin]配置（需要 editor_username='admin'、enabled=1、git_username/git_token 非空）”，编辑器 toast 提示（顶部状态轮询重复返回同一错误只提示一次，不重复弹窗），服务端 WARN“不存在可用的默认用户[admin]配置”只告警一次；步骤 5：配置入库后下次操作即时生效（默认用户未命中不缓存失败结果），无需刷新缓存/重启；步骤 6：克隆仓库或启动拉取会失败并记录带原因的日志（不静默回退 `resource.git`） |
 | CRED-17（P1） | 默认用户 default-user 可配置 | 1) 在凭证表新增一行 `ops`（`enabled=1`、`git_username/git_token` 有效）；2) 配置 `credential.db.default-user: ops` 并重启；3) 用未命中个人凭证的账号提交接口并查看日志；4) 同时把表中 `admin` 行删除，重复步骤 3；5) 恢复 `default-user: admin` 与 `admin` 行 | 默认用户变为 `ops`：日志显示 `默认用户: ops` 并使用 `ops` 的 Git 凭证提交推送成功；`admin` 行缺失不影响；若 `default-user` 指定的用户也不可用，则提示“请先去配置用户…不存在可用的默认用户[ops]配置…”；恢复后按 `admin` 生效 |
 

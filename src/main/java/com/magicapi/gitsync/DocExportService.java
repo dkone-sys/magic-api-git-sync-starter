@@ -24,12 +24,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -39,7 +33,6 @@ import java.util.regex.Pattern;
  * 遍历 magic-api 资源树提取接口元数据（路径、方法、分组、脚本、注解），
  * 解析脚本注释注解（@summary / @param / @header / @response）补充文档字段，
  * 注解缺失时从脚本与定义树推断（如 body.xxx 入参、return 对象字段）；
- * 导出前对每个接口做轻量校验（复用 {@link ScriptValidator}），不通过的接口在树中标记；
  * 示例中的敏感字段（密码/令牌等）自动脱敏。
  */
 public class DocExportService {
@@ -65,40 +58,16 @@ public class DocExportService {
     /** 从脚本 body.xxx 推断入参 */
     private static final Pattern BODY_FIELD_PATTERN = Pattern.compile("\\bbody\\.([A-Za-z_][\\w]*)");
 
-    private static final long VALIDATE_CACHE_TTL_MS = 5 * 60 * 1000L;
-
-    private static final int VALIDATE_CACHE_MAX_SIZE = 2048;
-
-    private static final int VALIDATE_THREADS = Math.max(2,
-            Math.min(4, Runtime.getRuntime().availableProcessors()));
-
-    /** 接口校验线程池（守护线程）：接口较多时并发校验，避免首次打开导出面板串行卡顿 */
-    private static final ExecutorService VALIDATE_EXECUTOR = Executors.newFixedThreadPool(VALIDATE_THREADS,
-            new ThreadFactory() {
-                private final AtomicInteger seq = new AtomicInteger();
-
-                @Override
-                public Thread newThread(Runnable r) {
-                    Thread thread = new Thread(r, "magic-doc-validate-" + seq.incrementAndGet());
-                    thread.setDaemon(true);
-                    return thread;
-                }
-            });
-
     private final MagicResourceService magicResourceService;
 
-    private final ScriptValidator scriptValidator;
-
-    /** 接口轻量校验结果缓存：key 含脚本内容哈希，脚本变更后自动失效 */
-    private final ConcurrentHashMap<String, CachedValidation> validationCache = new ConcurrentHashMap<>();
-
-    public DocExportService(MagicResourceService magicResourceService, ScriptValidator scriptValidator) {
+    public DocExportService(MagicResourceService magicResourceService) {
         this.magicResourceService = magicResourceService;
-        this.scriptValidator = scriptValidator;
     }
 
     /**
-     * 构建可选接口树（分组树 + 接口列表 + 轻量校验标记）
+     * 构建可选接口树（分组树 + 接口列表）
+     * <p>
+     * 只读取接口元数据（名称/路径/方法），不做脚本编译校验，保证导出面板快速打开
      */
     public Map<String, Object> buildTree() {
         Map<String, Object> result = new LinkedHashMap<>();
@@ -112,7 +81,6 @@ public class DocExportService {
             if (root == null) {
                 return result;
             }
-            prefetchValidations(root);
             if (root.getNode() != null && root.getNode().getId() != null) {
                 String rootGroupPath = safeGroupPath(root.getNode().getId());
                 rootApis.addAll(buildApiEntries(root.getNode().getId(), rootGroupPath));
@@ -160,131 +128,9 @@ public class DocExportService {
             entry.put("path", api.getPath());
             entry.put("method", api.getMethod());
             entry.put("url", buildUrl(groupPath, api));
-            ValidationResult validation = validationResult(api);
-            entry.put("valid", validation.valid);
-            entry.put("message", validation.valid ? "" : validation.message);
             list.add(entry);
         }
         return list;
-    }
-
-    /**
-     * 预取并缓存全部接口的轻量校验结果（未命中缓存的接口并发校验）
-     * <p>
-     * 接口校验包含脚本编译与数据库表/字段元数据查询，接口较多时串行首次执行耗时明显；
-     * 通过结果缓存 + 并发预取降低首次及后续打开导出面板的等待时间
-     */
-    private void prefetchValidations(TreeNode<Group> root) {
-        List<ApiInfo> apis = new ArrayList<>();
-        collectAllApis(root, apis);
-        if (apis.isEmpty()) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        List<ApiInfo> missing = new ArrayList<>();
-        for (ApiInfo api : apis) {
-            if (!isValidationCached(validationCacheKey(api), now)) {
-                missing.add(api);
-            }
-        }
-        if (missing.isEmpty()) {
-            return;
-        }
-        if (missing.size() == 1) {
-            ApiInfo api = missing.get(0);
-            computeValidation(api, validationCacheKey(api));
-            return;
-        }
-        List<Future<?>> futures = new ArrayList<>();
-        for (final ApiInfo api : missing) {
-            final String key = validationCacheKey(api);
-            futures.add(VALIDATE_EXECUTOR.submit(new Runnable() {
-                @Override
-                public void run() {
-                    computeValidation(api, key);
-                }
-            }));
-        }
-        for (Future<?> future : futures) {
-            try {
-                future.get();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            } catch (Exception ignored) {
-                // computeValidation 内部已兜底异常并写入缓存
-            }
-        }
-    }
-
-    private void collectAllApis(TreeNode<Group> node, List<ApiInfo> out) {
-        if (node == null) {
-            return;
-        }
-        Group group = node.getNode();
-        if (group != null && group.getId() != null) {
-            out.addAll(safeFiles(group.getId()));
-        }
-        if (node.getChildren() != null) {
-            for (TreeNode<Group> child : node.getChildren()) {
-                collectAllApis(child, out);
-            }
-        }
-    }
-
-    private ValidationResult validationResult(ApiInfo api) {
-        String key = validationCacheKey(api);
-        long now = System.currentTimeMillis();
-        CachedValidation cached = validationCache.get(key);
-        if (cached != null && cached.expireAt > now) {
-            return cached.result;
-        }
-        return computeValidation(api, key);
-    }
-
-    private ValidationResult computeValidation(ApiInfo api, String key) {
-        ValidationResult result;
-        try {
-            List<ScriptValidator.Issue> issues = scriptValidator.validateApi(api, null);
-            boolean valid = !ScriptValidator.hasErrors(issues);
-            result = new ValidationResult(valid, valid ? "" : firstErrorMessage(issues));
-        } catch (Exception e) {
-            String message = e.getMessage();
-            if (message == null || message.trim().isEmpty()) {
-                message = e.getClass().getSimpleName();
-            }
-            result = new ValidationResult(false, "校验异常: " + message);
-        }
-        putValidationCache(key, result);
-        return result;
-    }
-
-    private boolean isValidationCached(String key, long now) {
-        CachedValidation cached = validationCache.get(key);
-        return cached != null && cached.expireAt > now;
-    }
-
-    private String validationCacheKey(ApiInfo api) {
-        String id = api.getId() == null ? "" : api.getId();
-        String script = api.getScript() == null ? "" : api.getScript();
-        String path = api.getPath() == null ? "" : api.getPath();
-        String method = api.getMethod() == null ? "" : api.getMethod();
-        return id + "|" + script.length() + "|" + script.hashCode() + "|" + path + "|" + method;
-    }
-
-    private void putValidationCache(String key, ValidationResult result) {
-        if (validationCache.size() > VALIDATE_CACHE_MAX_SIZE) {
-            long now = System.currentTimeMillis();
-            for (Map.Entry<String, CachedValidation> entry : validationCache.entrySet()) {
-                if (entry.getValue().expireAt <= now) {
-                    validationCache.remove(entry.getKey(), entry.getValue());
-                }
-            }
-            if (validationCache.size() > VALIDATE_CACHE_MAX_SIZE) {
-                validationCache.clear();
-            }
-        }
-        validationCache.put(key, new CachedValidation(result, System.currentTimeMillis() + VALIDATE_CACHE_TTL_MS));
     }
 
     /**
@@ -457,18 +303,6 @@ public class DocExportService {
         }
         String url = groupPath == null || groupPath.isEmpty() ? apiPath : "/" + groupPath + apiPath;
         return url.replaceAll("/{2,}", "/");
-    }
-
-    private String firstErrorMessage(List<ScriptValidator.Issue> issues) {
-        if (issues == null) {
-            return "";
-        }
-        for (ScriptValidator.Issue issue : issues) {
-            if (issue.errorLevel()) {
-                return issue.getMessage();
-            }
-        }
-        return "";
     }
 
     // ==================== Markdown 生成 ====================
@@ -1167,26 +1001,6 @@ public class DocExportService {
             }
         }
         return annotations;
-    }
-
-    private static final class ValidationResult {
-        private final boolean valid;
-        private final String message;
-
-        private ValidationResult(boolean valid, String message) {
-            this.valid = valid;
-            this.message = message;
-        }
-    }
-
-    private static final class CachedValidation {
-        private final ValidationResult result;
-        private final long expireAt;
-
-        private CachedValidation(ValidationResult result, long expireAt) {
-            this.result = result;
-            this.expireAt = expireAt;
-        }
     }
 
     private static final class Annotation {

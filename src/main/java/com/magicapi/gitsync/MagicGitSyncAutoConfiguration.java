@@ -29,7 +29,7 @@ import javax.sql.DataSource;
  *   <li>{@link GitRepoHelper}：仓库操作与提交归属</li>
  *   <li>{@link GitSyncResource}：顶替官方 GitResource（官方 Bean 带 @ConditionalOnMissingBean）</li>
  *   <li>{@link CredentialService}：数据库凭证表（个人用户 → 默认用户 admin；关闭数据库凭证时回退全局账号）</li>
- *   <li>{@link ScriptValidator}：脚本校验（加载前校验 / pre-push 校验 / 导出前校验共用）</li>
+ *   <li>{@link ScriptValidator}：脚本校验（加载前校验 / pre-push 校验）</li>
  *   <li>{@link DocExportService}：Markdown 接口文档导出</li>
  *   <li>{@link GitHistoryService}：基于提交历史的代码追溯与单接口回退</li>
  *   <li>{@link MagicGitSyncService}：拉取/提交/互斥锁/自动 pull</li>
@@ -105,9 +105,8 @@ public class MagicGitSyncAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public DocExportService magicGitDocExportService(MagicResourceService magicResourceService,
-                                                     ScriptValidator scriptValidator) {
-        return new DocExportService(magicResourceService, scriptValidator);
+    public DocExportService magicGitDocExportService(MagicResourceService magicResourceService) {
+        return new DocExportService(magicResourceService);
     }
 
     @Bean
