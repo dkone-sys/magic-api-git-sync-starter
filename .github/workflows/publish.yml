@@ -23,6 +23,19 @@ jobs:
           gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           gpg-passphrase: GPG_PASSPHRASE
 
+      - name: Check version before publishing
+        run: |
+          VERSION=$(mvn --batch-mode --quiet help:evaluate -Dexpression=project.version -DforceStdout)
+          echo "pom.xml version: ${VERSION}, release tag: ${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_NAME#v}" != "${VERSION}" ]; then
+            echo "::error::Release tag ${GITHUB_REF_NAME} 与 pom.xml 中的 <version>${VERSION}</version> 不一致，请先更新 pom.xml 版本号再发布"
+            exit 1
+          fi
+          if curl -sfI "https://repo1.maven.org/maven2/io/github/dkone-sys/magic-api-git-sync-starter/${VERSION}/magic-api-git-sync-starter-${VERSION}.pom" > /dev/null; then
+            echo "::error::版本 ${VERSION} 已存在于 Maven Central，Central 不允许覆盖已有版本，请提升 pom.xml 版本号"
+            exit 1
+          fi
+
       - name: Publish to Maven Central
         run: mvn --batch-mode -Pdeploy deploy
         env:
