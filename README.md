@@ -77,7 +77,7 @@ magic-api:
 - 若表中不存在可用的 admin 配置，插件在拉取 / 提交 / 状态检测等操作时提示“请先去配置用户”，不再读取 `magic-api.resource.git.username/password`。
 - 默认用户可通过 `magic-api.git-sync.credential.db.default-user` 调整（默认 `admin`）；关闭 `credential.db.enabled=false` 后才改用 `magic-api.resource.git` 全局账号。
 
-> `web_password` 由宿主登录拦截器通过插件的 `CredentialService.verifyWebPassword()` 校验（可参考示例项目 `CustomAuthorizationInterceptor`）。使用插件时**建议取消宿主的硬编码账号**（至少生产环境不保留默认密码），统一由凭证表管理登录与提交身份。
+> `web_password` 需要由宿主登录拦截器通过插件的 `CredentialService.verifyWebPassword()` 校验，完整接入步骤与代码示例见下方“Web 编辑器登录接入（CustomAuthorizationInterceptor）”小节。硬编码账号可以保留（与凭证表账号并存，两者均可登录），生产环境建议不要保留默认密码。
 
 ## 使用说明
 
@@ -111,6 +111,128 @@ magic-api:
   不要手工给明文令牌加 `enc:v1:` 前缀，也不要把命令输出再做一次加密。解密密钥配置在 `credential.db.token-encrypt-key`，建议用环境变量注入；未配置密钥时明文行照常可用，密文行会解密失败并回退默认用户 admin 的配置。
 - **生效方式**：修改凭证表后无需重启，在“提交”弹窗点击“刷新凭证缓存”，或等待 `cache-ttl`（默认 5 分钟）过期。
 - **Web 登录密码**：`web_password` 为明文存储，仅用于 Web 编辑器登录校验，请控制好数据库访问权限。
+
+### Web 编辑器登录接入（CustomAuthorizationInterceptor）
+
+凭证表的 `web_password` 列需要由宿主自己的 `AuthorizationInterceptor` 调用插件的 `CredentialService.verifyWebPassword(username, password)` 才会参与登录校验，插件不会自动替换宿主已有的登录拦截器。
+
+**前提条件**
+
+- 插件已启用（`magic-api.git-sync.enabled=true`，默认开启）：`CredentialService` 由插件自动装配（`@ConditionalOnMissingBean`），无需手动注册 Bean；`magic-api.git-sync.enabled=false` 时该 Bean 不存在，`ObjectProvider.getIfAvailable()` 返回 `null`。
+- 数据库凭证表已启用（`credential.db.enabled=true`）且表中有 `web_password` 列（旧表升级执行 `sql/magic_git_sync_credential.sql` 里的 `ALTER TABLE` 语句）。
+- 宿主项目中已配置 `DataSource`（`CredentialService` 通过它查询凭证表，未配置 DataSource 时登录校验直接返回 `false`）。
+
+**接入步骤**
+
+1. 在 `AuthorizationInterceptor` 实现类中通过 `ObjectProvider<CredentialService>` 注入（不要直接注入 `CredentialService`，这样插件未启用或未装配时不会影响应用启动）；
+2. `login(username, password)`：先调用 `credentialService.verifyWebPassword(username, password)`，返回 `true` 时创建 `MagicUser` 并保存登录令牌（token -> user 映射）；返回 `false` 时继续校验内置硬编码账号（两者并存，均可登录）或其它原有登录方式；
+3. `requireLogin()` 返回 `true` 开启编辑器登录校验；`getUserByToken(token)` 按 token 返回用户，找不到抛 `MagicLoginException`；`logout(token)` 清理 token 映射，避免已失效 token 长期占用内存；
+4. 登录返回的 `MagicUser.username` 要与凭证表的 `editor_username` 一致：后续 Git 凭证查找（`editor_username` 匹配）与提交 author 注入都取这个用户名。
+
+**代码示例**（`CustomAuthorizationInterceptor`，已做脱敏处理）：
+
+```java
+package com.example.config;
+
+import com.magicapi.gitsync.CredentialService;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.stereotype.Component;
+import org.ssssssss.magicapi.core.context.MagicUser;
+import org.ssssssss.magicapi.core.exception.MagicLoginException;
+import org.ssssssss.magicapi.core.interceptor.AuthorizationInterceptor;
+
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+@Component
+public class CustomAuthorizationInterceptor implements AuthorizationInterceptor {
+
+    /**
+     * 数据库凭证表（magic_git_sync_credential.web_password）登录校验；
+     * 插件未启用/未装配时为空，不影响应用启动与宿主原有账号登录
+     */
+    private final ObjectProvider<CredentialService> credentialServiceProvider;
+
+    /** 已登录用户令牌存储（并发安全）：token -> MagicUser */
+    private final Map<String, MagicUser> tokens = new ConcurrentHashMap<>();
+
+    /**
+     * 内置硬编码账号（可选）：与数据库凭证表账号并存，两者记录的账号均可登录；
+     * 不使用硬编码账号时，删掉此 Map、静态块以及 login() 中的第 2 步即可
+     */
+    private static final Map<String, MagicUser> hardcodedUsers;
+
+    static {
+        // getToken() 字段用来存放密码（仅用于登录校验，不会作为登录后的 token 下发）
+        Map<String, MagicUser> users = new HashMap<>();
+        users.put("admin", new MagicUser("1", "admin", "your_hardcoded_password"));
+        hardcodedUsers = Collections.unmodifiableMap(users);
+    }
+
+    public CustomAuthorizationInterceptor(ObjectProvider<CredentialService> credentialServiceProvider) {
+        this.credentialServiceProvider = credentialServiceProvider;
+    }
+
+    @Override
+    public boolean requireLogin() {
+        return true;
+    }
+
+    @Override
+    public MagicUser getUserByToken(String token) throws MagicLoginException {
+        MagicUser user = token == null ? null : tokens.get(token);
+        if (user != null) {
+            return user;
+        }
+        throw new MagicLoginException("token无效");
+    }
+
+    @Override
+    public MagicUser login(String username, String password) throws MagicLoginException {
+        if (username == null || password == null) {
+            throw new MagicLoginException("用户名或密码不正确");
+        }
+        // 1) 先校验数据库凭证表 magic_git_sync_credential.web_password
+        CredentialService credentialService = credentialServiceProvider.getIfAvailable();
+        if (credentialService != null && credentialService.verifyWebPassword(username, password)) {
+            MagicUser user = new MagicUser(username, username,
+                    UUID.randomUUID().toString().replaceAll("-", ""));
+            tokens.put(user.getToken(), user);
+            return user;
+        }
+        // 2) 内置硬编码账号（可选，与凭证表账号并存）
+        MagicUser hardcoded = hardcodedUsers.get(username);
+        if (hardcoded != null && hardcoded.getUsername().equals(username)
+                && hardcoded.getToken().equals(password)) {
+            MagicUser user = new MagicUser(hardcoded.getId(), hardcoded.getUsername(),
+                    UUID.randomUUID().toString().replaceAll("-", ""));
+            tokens.put(user.getToken(), user);
+            return user;
+        }
+        throw new MagicLoginException("用户名或密码不正确");
+    }
+
+    @Override
+    public void logout(String token) {
+        if (token != null) {
+            tokens.remove(token);
+        }
+    }
+}
+```
+
+**校验规则**
+
+- `verifyWebPassword()` 仅在数据库凭证启用、表/列配置合法、按 `editor_username` 命中记录、`enabled` 为启用状态、`web_password` 非空且与输入密码一致（常量时间比对）时返回 `true`；
+- 未命中 / 密码为空 / `enabled=0` / 查询异常（例如旧表没有 `web_password` 列）/ `credential.db.enabled=false` 时返回 `false`，由拦截器继续原有校验，不会因为数据库问题把内置账号锁死；
+- 登录校验不缓存，改表后下次登录立即生效（无需“刷新凭证缓存”或重启应用）；日志只记录用户名，不打印密码；
+- `web_password` 为明文存储、不做加密/哈希，请控制好数据库访问权限；
+- 只需要 Web 登录账号、不需要个人 Git 凭证时，`git_username` / `git_token` 填空字符串 `''` 即可（Git 凭证回退默认用户 admin 的配置）。
+
+**硬编码账号说明**：可以继续使用硬编码账号，它与凭证表账号并存、均可登录；不需要时删掉示例里的 `hardcodedUsers`、静态块和 `login()` 第 2 步，统一由凭证表管理 Web 登录密码、Git 推送凭证与提交作者即可；生产环境建议不要保留默认密码。
 
 ### pre-push 校验钩子（可选）
 
@@ -181,6 +303,7 @@ magic-api:
 
   resource:
     type: git                                         # 必须使用 git 存储
+    # location: /data/magic-api                       # 本地克隆目录（默认 /data/magic-api/，Windows 为当前盘符根目录下 data\magic-api）；同机多服务需各自配置不同目录
     git:
       url: https://gitee.com/your/repo.git            # Git 远程仓库地址
       # 凭证默认使用数据库凭证表（credential.db.enabled=true 时此处不生效）：
@@ -192,7 +315,7 @@ magic-api:
   git-sync:
     enabled: true                                     # 插件总开关（默认 true）
     auto-commit: true                                 # 保存 / 删除 / 重命名后是否自动提交推送（默认 true；false 时由“提交”按钮选择性提交）
-    # remote-url: https://gitee.com/your/repo.git     # 可选：同步前自动把本地 origin 改写为该地址
+    # remote-url: https://gitee.com/your/repo.git     # 可选：同步前把本地仓库 origin 远端地址校准为该值（与本地代码目录无关）
 
     conflict-check:                                   # 保存时冲突检测
       enabled: true                                   # 是否开启冲突检测（默认 true）
@@ -241,14 +364,14 @@ magic-api:
 ## 注意事项
 
 1. **不要在重要仓库上直接试玩**：插件会执行真实的 commit / push / pull，请先使用独立的测试仓库验证；建议每次操作前确认分支与远端地址。
-2. **本地克隆目录固定**：Git 存储模式下，服务端本地克隆目录为 Linux `/data/magic-api/`、Windows `D:\data\magic-api\`；`magic-api.location` 对 git 存储不生效。
+2. **本地克隆目录**：Git 存储模式下，服务端本地克隆目录由 `magic-api.resource.location` 决定，默认 Linux `/data/magic-api/`、Windows 当前盘符根目录 `\data\magic-api`（如 `D:\data\magic-api\`）。同一台机器部署多个服务时，必须为每个服务配置不同的 `magic-api.resource.location`（例如 `/data/magic-api-service-a`、`/data/magic-api-service-b`），并避免使用默认的 `data/magic-api` 目录，否则会共用或误用同一个本地克隆仓库；`magic-api.location` 不是有效配置键。`magic-api.git-sync.remote-url` 只校准本地仓库的 `origin` 远端地址，与本地目录无关。
 3. **未提交修改的保护**：`auto-commit=false` 时保存只写服务器本地工作区；本地有未提交修改且远端有新提交时拉取会被拒绝（`DIRTY_LOCAL`），请先提交或处理本地修改。多实例部署时各节点本地仓库相互独立。
 4. **不自动回滚**：拉取校验失败、冲突检测、历史回退等流程都不会执行 `git reset`，也不会静默覆盖本地或远端内容；历史回退通过生成新提交并推送实现，不改写已有历史。
 5. **全量回退与单文件回退**：单文件回退只改写选中的 `.ms` 文件；全量回退会把整个仓库恢复到所选提交时的状态（该提交之后新增的文件被删除、之后删除的文件被恢复），要求本地工作区干净（无未提交修改），否则会被拒绝。
 6. **回退后的刷新确认框**：选择“立即刷新”会丢失当前页面中未保存的修改；选择“取消”后服务端接口已经是最新内容，稍后手动刷新页面即可。
 7. **令牌安全**：私人令牌不要提交到 Git 仓库或发到群聊；优先使用环境变量注入密钥 + 数据库凭证表 + `enc:v1:` 密文存储。密文必须由 `TokenCipher encrypt` 一次生成并整串入库，**不能手工拼 `enc:v1:` 前缀，也不能对输出再次加密**；更换密钥后旧密文会全部失效，需要用新密钥重新加密。
 8. **凭证缓存与 admin 默认用户**：修改凭证表数据后记得在“提交”弹窗点击“刷新凭证缓存”，或等待 `cache-ttl` 过期，否则可能仍使用旧凭证。数据库凭证启用时表中必须存在可用的 `admin` 用户配置（`editor_username='admin'`、`enabled=1`、`git_username/git_token` 非空），否则拉取/提交/状态检测会提示“请先去配置用户”；admin 未配置的结果不缓存，配置入库后下次操作立即生效。
-9. **建议取消硬编码账号**：接入插件后建议取消宿主 `CustomAuthorizationInterceptor` 中的硬编码账号（尤其生产环境不要保留默认密码），统一由凭证表管理 Web 登录密码与 Git 凭证；`web_password` 为明文存储，请做好数据库权限控制。
+9. **硬编码账号与数据库凭证并存**：宿主 `CustomAuthorizationInterceptor` 中的硬编码账号可以保留（与凭证表 `web_password` 账号并存，均可登录），生产环境建议去掉默认密码或统一由凭证表管理 Web 登录密码与 Git 凭证（接入方式见“Web 编辑器登录接入（CustomAuthorizationInterceptor）”小节）；`web_password` 为明文存储，请做好数据库权限控制。
 10. **pre-push 钩子是 fail-open 的**：服务端不可达时钩子只会输出警告并允许推送，不会阻断；如果配置了 `pre-push.token`，钩子必须携带一致的 `X-Git-Sync-Token`，否则校验不通过。
 11. **自动拉取默认关闭**：`auto-pull.enabled=true` 后会与手动拉取共用互斥锁，请合理设置 `interval`；`pull.lock-timeout` 超时会返回“正在同步中，请稍候重试”。
 12. **AI IDE 与 Web 协作**：使用 Trae / Qoder 编辑仓库时，推送前先 `git pull`，并尽量避免与 Web 编辑器同时修改同一个接口。
@@ -259,7 +382,7 @@ magic-api:
 
 - 统一配置前缀为 `magic-api.git-sync.*`，引入依赖并配置 `resource.type=git` 后自动装配；
 - 在官方 Git 存储基础上新增：保存冲突检测与三栏合并面板、选择性提交（含 diff 预览）、提交者身份归属（author 注入）、拉取前校验与强制加载、远端变更检测（拉取按钮变蓝）、定时自动拉取与互斥锁、Markdown 接口文档导出、基于 Git 提交的代码历史与回退（支持单文件回退与全量回退）、pre-push 校验钩子；
-- 多人凭证统一为“数据库凭证表（个人用户 → 默认用户 admin）+ 关闭数据库凭证时回退全局账号”，`git_token` 支持明文与 `enc:v1:` 密文混用，同一张表支持维护 Web 登录密码 `web_password`；
+- 多人凭证统一为“数据库凭证表（个人用户 → 默认用户 admin）+ 关闭数据库凭证时回退全局账号”，`git_token` 支持明文与 `enc:v1:` 密文混用，同一张表支持维护 Web 登录密码 `web_password`（宿主 `AuthorizationInterceptor` 调用 `CredentialService.verifyWebPassword()` 接入校验）；
 - 提交说明只记录用户填写的备注（自动提交默认为“保存更新”，回退默认为“回退到提交 <短ID>”），不再自动拼接 `[magic-api]` 前缀、接口路径与作者信息；提交者身份只写入 Git author；
 - 历史回退支持单文件回退与全量回退（整个仓库恢复到所选提交状态），回退成功后弹出确认框询问是否立即刷新编辑器（确定即刷新并恢复标签页，取消则提示稍后手动刷新）；
 - 移除 yml 内嵌 `credentials` 列表配置。
