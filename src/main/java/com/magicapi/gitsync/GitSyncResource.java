@@ -46,6 +46,10 @@ public class GitSyncResource extends FileResource {
             // 启动时同步一次远程；失败不阻断启动，本地已有文件仍可加载
             boolean changed = helper.pull(null);
             log.info("MagicAPI Git 存储启动拉取完成, 有新提交: {}", changed);
+        } catch (GitMergeConflictException e) {
+            // 冲突已安全中止合并（不残留 MERGING 状态），本地提交与文件保留，进编辑器后由冲突面板解决
+            log.warn("MagicAPI Git 存储启动拉取检测到合并冲突，已中止合并并使用本地现有文件，请在编辑器冲突面板中解决: {}",
+                    e.getMessage());
         } catch (Exception e) {
             log.error("MagicAPI Git 存储启动拉取失败，使用本地现有文件: {}", e.getMessage());
         }

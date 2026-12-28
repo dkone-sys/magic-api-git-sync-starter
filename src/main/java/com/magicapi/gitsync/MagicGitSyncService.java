@@ -10,6 +10,7 @@ import org.ssssssss.magicapi.utils.JsonUtils;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -46,7 +47,11 @@ public class MagicGitSyncService implements InitializingBean, DisposableBean {
         /** 其他同步正在进行，等待互斥锁超时 */
         LOCKED,
         /** 本地存在未提交修改且远程有新提交，拒绝拉取 */
-        DIRTY_LOCAL
+        DIRTY_LOCAL,
+        /** 本地提交与远端更新存在合并冲突（或检测到遗留未完成合并），需在冲突面板中解决 */
+        CONFLICT,
+        /** 此前推送失败滞留的本地提交（如冲突合并提交）已补推到远端 */
+        PUSHED
     }
 
     /** 一次同步的结果 */
@@ -56,9 +61,18 @@ public class MagicGitSyncService implements InitializingBean, DisposableBean {
 
         private final List<ScriptValidator.Issue> issues;
 
+        /** CONFLICT 时的冲突数据（其它状态为 null） */
+        private final GitMergeConflictException.MergeConflict conflict;
+
         public SyncResult(SyncStatus status, List<ScriptValidator.Issue> issues) {
+            this(status, issues, null);
+        }
+
+        public SyncResult(SyncStatus status, List<ScriptValidator.Issue> issues,
+                          GitMergeConflictException.MergeConflict conflict) {
             this.status = status;
             this.issues = issues == null ? new ArrayList<ScriptValidator.Issue>() : issues;
+            this.conflict = conflict;
         }
 
         public SyncStatus getStatus() {
@@ -68,6 +82,11 @@ public class MagicGitSyncService implements InitializingBean, DisposableBean {
         /** 校验项（VALIDATION_FAILED 时为阻断+提示，UPDATED 时为提示项，其余为空） */
         public List<ScriptValidator.Issue> getIssues() {
             return issues;
+        }
+
+        /** CONFLICT 时的冲突数据（其它状态为 null） */
+        public GitMergeConflictException.MergeConflict getConflict() {
+            return conflict;
         }
     }
 
@@ -152,17 +171,39 @@ public class MagicGitSyncService implements InitializingBean, DisposableBean {
             if (loadedCommit == null) {
                 loadedCommit = before;
             }
+            // 旧版本冲突遗留的未完成合并（仓库处于 MERGING 状态）：中止后返回结构化冲突数据，由冲突面板解决
+            GitMergeConflictException.MergeConflict legacy = helper.recoverUnfinishedMerge(editorUsername);
+            if (legacy != null) {
+                log.warn("MagicAPI Git 检测到未完成的合并冲突，等待冲突面板解决, 操作者: {}", editorUsername);
+                return new SyncResult(SyncStatus.CONFLICT, null, legacy);
+            }
             if (helper.hasLocalChanges() && helper.hasRemoteChanges(editorUsername)) {
                 log.warn("MagicAPI Git 本地存在未提交修改且远程有新提交，拒绝拉取, 操作者: {}", editorUsername);
                 return new SyncResult(SyncStatus.DIRTY_LOCAL, null);
             }
-            boolean changed = helper.pull(editorUsername);
+            boolean changed;
+            try {
+                changed = helper.pull(editorUsername);
+            } catch (GitMergeConflictException e) {
+                // 本地提交与远端更新冲突：已安全中止合并（不残留 MERGING 状态），返回冲突数据由面板解决
+                log.warn("MagicAPI Git 拉取存在合并冲突，等待冲突面板解决, 操作者: {}, 冲突文件数: {}",
+                        editorUsername, e.getConflict() == null ? 0 : e.getConflict().getFiles().size());
+                return new SyncResult(SyncStatus.CONFLICT, null, e.getConflict());
+            }
             String after = helper.headCommit();
             if (after == null) {
                 return new SyncResult(SyncStatus.NOT_CHANGED, null);
             }
             boolean headMoved = loadedCommit != null && !loadedCommit.equals(after);
             if (!changed && !headMoved) {
+                // 此前推送失败滞留的本地提交（如冲突合并后的合并提交）：拉取时自动补推，形成闭环
+                try {
+                    if (helper.pushPendingCommits(editorUsername)) {
+                        return new SyncResult(SyncStatus.PUSHED, null);
+                    }
+                } catch (Exception e) {
+                    log.warn("MagicAPI Git 补推本地滞留提交失败, 操作者: {}, 原因: {}", editorUsername, e.getMessage());
+                }
                 return new SyncResult(SyncStatus.NOT_CHANGED, null);
             }
             MagicGitSyncProperties.PreloadCheck preloadCheck = syncProperties.getPreloadCheck();
@@ -251,6 +292,52 @@ public class MagicGitSyncService implements InitializingBean, DisposableBean {
             }
             return result;
         } finally {
+            invalidateRemoteStatusCache();
+            pullLock.unlock();
+        }
+    }
+
+    /**
+     * 解决 Git 合并冲突并推送：重新拉取、合并（套用前端冲突面板的解决方案）、
+     * 生成合并提交并推送，成功后刷新内存接口并更新已加载基线。
+     * 与拉取/提交/回退共用同步互斥锁。
+     *
+     * @param editorUsername 编辑器登录用户名（凭证匹配与提交 author 归属），可为 null
+     * @param message        合并提交说明（为空时使用默认“保存更新”）
+     * @param resolutions    每个冲突文件的解决结果（内容或删除）
+     * @return 结果描述
+     */
+    public String resolveMergeConflict(String editorUsername, String message,
+                                       List<GitMergeConflictException.MergeResolution> resolutions) throws Exception {
+        long timeoutMillis = lockTimeoutMillis();
+        boolean locked;
+        try {
+            locked = pullLock.tryLock(timeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("正在同步中，请稍候重试");
+        }
+        if (!locked) {
+            log.warn("MagicAPI Git 解决冲突等待互斥锁超时, 操作者: {}, 超时: {}ms", editorUsername, timeoutMillis);
+            throw new IllegalStateException("正在同步中，请稍候重试");
+        }
+        try {
+            String result = helper.resolveMergeConflict(editorUsername, message, resolutions);
+            magicResourceService.refresh();
+            loadedCommit = helper.headCommit();
+            log.info("MagicAPI Git 已解决合并冲突并重新加载接口, 操作者: {}, 结果: {}", editorUsername, result);
+            return result;
+        } finally {
+            // 部分失败时（如合并提交已生成但推送失败）本地 HEAD 可能已前进，刷新内存避免与仓库不一致
+            try {
+                String head = helper.headCommit();
+                if (head != null && !head.equals(loadedCommit)) {
+                    magicResourceService.refresh();
+                    loadedCommit = head;
+                }
+            } catch (Exception e) {
+                log.debug("解决冲突后同步内存基线失败: {}", e.getMessage());
+            }
             invalidateRemoteStatusCache();
             pullLock.unlock();
         }
@@ -422,8 +509,21 @@ public class MagicGitSyncService implements InitializingBean, DisposableBean {
         }
         try {
             ApiInfo api = JsonUtils.readValue(header, ApiInfo.class);
-            if (api == null || (api.getId() == null && api.getName() == null
-                    && api.getPath() == null && api.getMethod() == null)) {
+            if (api == null) {
+                return null;
+            }
+            // ApiInfo 构造器默认 method=GET：头部 JSON 未携带 method（函数/任务等非接口脚本）时还原为 null，
+            // 避免提交列表、校验提示把函数等误显示为 GET 接口
+            try {
+                Map<?, ?> raw = JsonUtils.readValue(header, Map.class);
+                if (raw != null && !raw.containsKey("method")) {
+                    api.setMethod(null);
+                }
+            } catch (Exception ignore) {
+                // 原始字段解析失败时保留 ApiInfo 默认值
+            }
+            if (api.getId() == null && api.getName() == null
+                    && api.getPath() == null && api.getMethod() == null) {
                 // 元数据头无任何接口字段，视为非 .ms 定义文件
                 return null;
             }
@@ -502,7 +602,8 @@ public class MagicGitSyncService implements InitializingBean, DisposableBean {
             try {
                 SyncResult result = sync(null, false);
                 if (result.getStatus() == SyncStatus.UPDATED || result.getStatus() == SyncStatus.VALIDATION_FAILED
-                        || result.getStatus() == SyncStatus.DIRTY_LOCAL) {
+                        || result.getStatus() == SyncStatus.DIRTY_LOCAL || result.getStatus() == SyncStatus.CONFLICT
+                        || result.getStatus() == SyncStatus.PUSHED) {
                     log.info("MagicAPI Git 自动拉取结果: {}", result.getStatus());
                 }
             } catch (Throwable t) {

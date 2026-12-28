@@ -8,6 +8,7 @@ import org.ssssssss.magicapi.core.context.MagicUser;
 import org.ssssssss.magicapi.core.interceptor.AuthorizationInterceptor;
 import org.ssssssss.magicapi.core.model.ApiInfo;
 import org.ssssssss.magicapi.core.model.MagicEntity;
+import org.ssssssss.magicapi.core.model.PathMagicEntity;
 import org.ssssssss.magicapi.core.service.MagicResourceService;
 import org.ssssssss.magicapi.utils.JsonUtils;
 import org.ssssssss.magicapi.utils.ROT13Utils;
@@ -119,10 +120,18 @@ public class GitSyncConflictFilter extends OncePerRequestFilter {
                 if (latest != null) {
                     String latestVersion = GitSyncVersionUtils.versionOf(latest);
                     if (!latestVersion.equals(baseVersion)) {
-                        log.warn("MagicAPI Git 保存冲突被拒绝, 接口: {}, 操作者: {}, 携带版本: {}, 最新版本: {}",
-                                interfacePath, editorUsername, baseVersion, latestVersion);
-                        writeConflict(response, entity, interfacePath, baseVersion, latestVersion, latest);
-                        return;
+                        // 基线不一致时再比较本次保存内容与最新版本：完全一致（如仅换行符/旧版基线算法差异）
+                        // 说明保存不会覆盖任何实际改动，直接放行，不弹冲突面板
+                        String localVersion = GitSyncVersionUtils.versionOf(entity);
+                        if (latestVersion.equals(localVersion)) {
+                            log.info("MagicAPI Git 保存跳过冲突（内容与最新一致）, 接口: {}, 操作者: {}, 携带版本: {}",
+                                    interfacePath, editorUsername, baseVersion);
+                        } else {
+                            log.warn("MagicAPI Git 保存冲突被拒绝, 接口: {}, 操作者: {}, 携带版本: {}, 本地版本: {}, 最新版本: {}",
+                                    interfacePath, editorUsername, baseVersion, localVersion, latestVersion);
+                            writeConflict(response, entity, interfacePath, baseVersion, latestVersion, latest);
+                            return;
+                        }
                     }
                 }
             }
@@ -178,6 +187,28 @@ public class GitSyncConflictFilter extends OncePerRequestFilter {
      * 与 magic-api MagicResourceController.saveFile 的 ROT13Utils.decrypt 规则一致。
      */
     private ApiInfo parseEntity(byte[] body) {
+        String json = decodeBodyJson(body);
+        if (json == null) {
+            return null;
+        }
+        ApiInfo entity = JsonUtils.readValue(json, ApiInfo.class);
+        if (entity != null) {
+            // ApiInfo 构造器默认 method=GET：请求 JSON 未携带 method（如函数等非接口实体）时还原为 null，
+            // 避免接口路径、冲突信息、版本哈希被错误地带上 GET
+            try {
+                Map<?, ?> raw = JsonUtils.readValue(json, Map.class);
+                if (raw != null && !raw.containsKey("method")) {
+                    entity.setMethod(null);
+                }
+            } catch (Exception e) {
+                // 原始字段解析失败时保留 ApiInfo 默认值
+            }
+        }
+        return entity;
+    }
+
+    /** 解码保存请求体：JSON 字符串包裹的 ROT13(Base64(UTF-8 JSON)) → 原始 JSON */
+    private String decodeBodyJson(byte[] body) {
         if (body == null || body.length == 0) {
             return null;
         }
@@ -193,8 +224,7 @@ public class GitSyncConflictFilter extends OncePerRequestFilter {
         }
         String base64 = ROT13Utils.rot13(raw).trim();
         byte[] decoded = Base64.getDecoder().decode(base64);
-        String json = new String(decoded, StandardCharsets.UTF_8);
-        return JsonUtils.readValue(json, ApiInfo.class);
+        return new String(decoded, StandardCharsets.UTF_8);
     }
 
     private String buildInterfacePath(ApiInfo entity) {
@@ -225,8 +255,10 @@ public class GitSyncConflictFilter extends OncePerRequestFilter {
         remote.put("script", latest.getScript());
         remote.put("updateBy", latest.getUpdateBy());
         remote.put("updateTime", latest.getUpdateTime());
+        if (latest instanceof PathMagicEntity) {
+            remote.put("path", ((PathMagicEntity) latest).getPath());
+        }
         if (latest instanceof ApiInfo) {
-            remote.put("path", ((ApiInfo) latest).getPath());
             remote.put("method", ((ApiInfo) latest).getMethod());
         }
         data.put("remote", remote);

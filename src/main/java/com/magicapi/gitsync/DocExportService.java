@@ -14,9 +14,11 @@ import org.ssssssss.magicapi.core.model.TreeNode;
 import org.ssssssss.magicapi.core.service.MagicResourceService;
 import org.ssssssss.magicapi.utils.JsonUtils;
 
+import java.text.Collator;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -24,6 +26,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -58,6 +61,13 @@ public class DocExportService {
     /** 从脚本 body.xxx 推断入参 */
     private static final Pattern BODY_FIELD_PATTERN = Pattern.compile("\\bbody\\.([A-Za-z_][\\w]*)");
 
+    /** 名称排序规则：中文拼音升序，与编辑器左侧资源树默认排序一致（Collator 非线程安全，按线程持有） */
+    private static final ThreadLocal<Collator> NAME_COLLATOR =
+            ThreadLocal.withInitial(() -> Collator.getInstance(Locale.CHINA));
+
+    private static final Comparator<String> BY_NAME =
+            (a, b) -> NAME_COLLATOR.get().compare(a == null ? "" : a, b == null ? "" : b);
+
     private final MagicResourceService magicResourceService;
 
     public DocExportService(MagicResourceService magicResourceService) {
@@ -85,12 +95,9 @@ public class DocExportService {
                 String rootGroupPath = safeGroupPath(root.getNode().getId());
                 rootApis.addAll(buildApiEntries(root.getNode().getId(), rootGroupPath));
             }
-            if (root.getChildren() != null) {
-                for (TreeNode<Group> child : root.getChildren()) {
-                    if (child != null && child.getNode() != null) {
-                        groups.add(buildGroupEntry(child));
-                    }
-                }
+            // 排序与编辑器左侧资源树默认规则一致：分组在前、接口在后，同级按名称中文拼音升序
+            for (TreeNode<Group> child : sortedChildGroups(root)) {
+                groups.add(buildGroupEntry(child));
             }
         } catch (Exception e) {
             log.warn("MagicAPI Git 构建导出接口树失败: {}", e.getMessage());
@@ -107,12 +114,8 @@ public class DocExportService {
         entry.put("path", groupPath);
         entry.put("apis", buildApiEntries(group.getId(), groupPath));
         List<Map<String, Object>> children = new ArrayList<>();
-        if (node.getChildren() != null) {
-            for (TreeNode<Group> child : node.getChildren()) {
-                if (child != null && child.getNode() != null) {
-                    children.add(buildGroupEntry(child));
-                }
-            }
+        for (TreeNode<Group> child : sortedChildGroups(node)) {
+            children.add(buildGroupEntry(child));
         }
         entry.put("children", children);
         return entry;
@@ -120,7 +123,7 @@ public class DocExportService {
 
     private List<Map<String, Object>> buildApiEntries(String groupId, String groupPath) {
         List<Map<String, Object>> list = new ArrayList<>();
-        List<ApiInfo> apis = safeFiles(groupId);
+        List<ApiInfo> apis = sortedFiles(groupId);
         for (ApiInfo api : apis) {
             Map<String, Object> entry = new LinkedHashMap<>();
             entry.put("id", api.getId());
@@ -128,6 +131,8 @@ public class DocExportService {
             entry.put("path", api.getPath());
             entry.put("method", api.getMethod());
             entry.put("url", buildUrl(groupPath, api));
+            // 最后修改时间（毫秒）：导出面板据此默认勾选最近 N 天内修改的接口
+            entry.put("updateTime", api.getUpdateTime());
             list.add(entry);
         }
         return list;
@@ -216,13 +221,12 @@ public class DocExportService {
             if (root == null) {
                 return items;
             }
-            if (root.getNode() != null) {
-                collectGroupItems(root.getNode(), items);
+            for (TreeNode<Group> child : sortedChildGroups(root)) {
+                collectNodeItems(child, items);
             }
-            if (root.getChildren() != null) {
-                for (TreeNode<Group> child : root.getChildren()) {
-                    collectNodeItems(child, items);
-                }
+            if (root.getNode() != null) {
+                // 根级接口（无分组归属）排在所有分组之后，与左侧资源树一致
+                collectGroupItems(root.getNode(), items);
             }
         } catch (Exception e) {
             log.warn("MagicAPI Git 收集接口失败: {}", e.getMessage());
@@ -234,12 +238,11 @@ public class DocExportService {
         if (node == null || node.getNode() == null) {
             return;
         }
-        collectGroupItems(node.getNode(), items);
-        if (node.getChildren() != null) {
-            for (TreeNode<Group> child : node.getChildren()) {
-                collectNodeItems(child, items);
-            }
+        // 子分组在前、分组内接口在后，与左侧资源树（文件夹在前、文件在后）一致
+        for (TreeNode<Group> child : sortedChildGroups(node)) {
+            collectNodeItems(child, items);
         }
+        collectGroupItems(node.getNode(), items);
     }
 
     private void collectGroupItems(Group group, List<DocItem> items) {
@@ -247,9 +250,33 @@ public class DocExportService {
             return;
         }
         String groupPath = safeGroupPath(group.getId());
-        for (ApiInfo api : safeFiles(group.getId())) {
+        for (ApiInfo api : sortedFiles(group.getId())) {
             items.add(new DocItem(group.getId(), groupPath, api));
         }
+    }
+
+    /** 按名称（中文拼音升序）原地排序并返回原列表 */
+    private static <T> List<T> sortByName(List<T> items, Function<T, String> nameGetter) {
+        items.sort((a, b) -> BY_NAME.compare(nameGetter.apply(a), nameGetter.apply(b)));
+        return items;
+    }
+
+    private List<ApiInfo> sortedFiles(String groupId) {
+        return sortByName(safeFiles(groupId), api -> api == null ? null : api.getName());
+    }
+
+    /** 取有效子分组并按名称（中文拼音升序）排序 */
+    private List<TreeNode<Group>> sortedChildGroups(TreeNode<Group> node) {
+        List<TreeNode<Group>> children = new ArrayList<>();
+        if (node == null || node.getChildren() == null) {
+            return children;
+        }
+        for (TreeNode<Group> child : node.getChildren()) {
+            if (child != null && child.getNode() != null) {
+                children.add(child);
+            }
+        }
+        return sortByName(children, child -> child.getNode().getName());
     }
 
     private List<ApiInfo> safeFiles(String groupId) {

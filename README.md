@@ -28,7 +28,7 @@
 <dependency>
     <groupId>io.github.dkone-sys</groupId>
     <artifactId>magic-api-git-sync-starter</artifactId>
-    <version>2.0.0</version>
+    <version>2.0.2</version>
 </dependency>
 ```
 
@@ -105,7 +105,7 @@ magic-api:
 - **令牌明文 / 密文**：`git_token` 不带前缀按明文使用；以 `enc:v1:` 开头按密文解密，同一张表可以混用。密文由命令生成，**一次命令的输出（自带 `enc:v1:` 前缀）整串粘贴入库即可**：
 
   ```bash
-  java -cp magic-api-git-sync-starter-2.0.0.jar com.magicapi.gitsync.TokenCipher encrypt <明文令牌> <密钥>
+  java -cp magic-api-git-sync-starter-2.0.2.jar com.magicapi.gitsync.TokenCipher encrypt <明文令牌> <密钥>
   ```
 
   不要手工给明文令牌加 `enc:v1:` 前缀，也不要把命令输出再做一次加密。解密密钥配置在 `credential.db.token-encrypt-key`，建议用环境变量注入；未配置密钥时明文行照常可用，密文行会解密失败并回退默认用户 admin 的配置。
@@ -378,7 +378,15 @@ magic-api:
 
 ## 版本说明
 
-### 2.0.0（当前版本）
+### 2.0.2（当前版本）
+
+- 提交弹窗改为平铺列表并显示类型徽标（接口 / 函数 / 任务 / 分组 / 其他），默认勾选当前账号修改的文件（按 `updateBy` 归属，为空回退 `createBy`）；
+- 提交与导出弹窗支持按时间范围自动勾选默认 7 天内修改的文件，时间范围可调整；
+- 多文件冲突时，双边修改被自动合并的文件也会进入冲突面板要求确认，后端强制校验全部冲突与待确认文件都已给出解决方案，避免只处理一个冲突就提交；
+- 解决冲突后的提交行为对齐 IDEA 推送被拒时的更新方式：本地仅比远端多一个未推送提交时，将其重放到远端之上（保留原提交作者、作者时间与提交说明）只生成一条提交；本地存在多条未推送提交时生成标准合并提交 `Merge remote-tracking branch 'origin/<branch>'`；
+- 修复保存冲突误报（版本哈希 EOL 归一化、函数实体字段一致性）及同一文件远端更新 + 本地未提交修改时冲突无法解决的问题。
+
+### 2.0.0
 
 - 统一配置前缀为 `magic-api.git-sync.*`，引入依赖并配置 `resource.type=git` 后自动装配；
 - 在官方 Git 存储基础上新增：保存冲突检测与三栏合并面板、选择性提交（含 diff 预览）、提交者身份归属（author 注入）、拉取前校验与强制加载、远端变更检测（拉取按钮变蓝）、定时自动拉取与互斥锁、Markdown 接口文档导出、基于 Git 提交的代码历史与回退（支持单文件回退与全量回退）、pre-push 校验钩子；

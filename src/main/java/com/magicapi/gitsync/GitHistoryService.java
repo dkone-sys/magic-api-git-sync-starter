@@ -490,13 +490,11 @@ public class GitHistoryService {
             if (isDirtyPath(status, file)) {
                 throw new IllegalStateException("该接口存在未提交的本地修改，请先提交或撤销修改后再回退");
             }
-            // 先拉取远程最新，避免生成回退提交后无法推送
+            // 先拉取远程最新，避免生成回退提交后无法推送（冲突安全：不残留 MERGING 状态）
             try {
-                PullCommand pull = git.pull().setRemote("origin").setRemoteBranchName(gitProperties.getBranch());
-                pull.setCredentialsProvider(repoHelper.credentialProvider(editorUsername));
-                if (!pull.call().isSuccessful()) {
-                    throw new IllegalStateException("拉取远程最新代码失败（可能存在本地未提交修改或合并冲突），请先处理后再重试回退");
-                }
+                repoHelper.pullOnOpenGit(git, editorUsername);
+            } catch (GitMergeConflictException e) {
+                throw new IllegalStateException("拉取远程最新代码时与本地提交存在冲突，请先在冲突处理面板中解决冲突后再重试回退", e);
             } catch (IllegalStateException e) {
                 throw e;
             } catch (Exception e) {
@@ -570,13 +568,11 @@ public class GitHistoryService {
             if (!status.isClean()) {
                 throw new IllegalStateException("本地存在未提交的修改，请先提交或撤销修改后再全量回退");
             }
-            // 先拉取远程最新，避免生成回退提交后无法推送
+            // 先拉取远程最新，避免生成回退提交后无法推送（冲突安全：不残留 MERGING 状态）
             try {
-                PullCommand pull = git.pull().setRemote("origin").setRemoteBranchName(gitProperties.getBranch());
-                pull.setCredentialsProvider(repoHelper.credentialProvider(editorUsername));
-                if (!pull.call().isSuccessful()) {
-                    throw new IllegalStateException("拉取远程最新代码失败（可能存在本地未提交修改或合并冲突），请先处理后再重试回退");
-                }
+                repoHelper.pullOnOpenGit(git, editorUsername);
+            } catch (GitMergeConflictException e) {
+                throw new IllegalStateException("拉取远程最新代码时与本地提交存在冲突，请先在冲突处理面板中解决冲突后再重试回退", e);
             } catch (IllegalStateException e) {
                 throw e;
             } catch (Exception e) {

@@ -31,6 +31,7 @@ import java.util.Map;
  *   <li>GET /magic/git-sync/local-changes：读取本地工作区未提交的变更文件列表（供提交弹窗勾选部分提交）</li>
  *   <li>GET /magic/git-sync/local-diff：读取本地某变更文件相对 HEAD 的内容（提交弹窗点击文件查看修改内容）</li>
  *   <li>POST /magic/git-sync/commit-selected：只提交并推送勾选的文件，未勾选修改保留在工作区</li>
+ *   <li>POST /magic/git-sync/resolve-merge：提交冲突面板的合并结果，重新合并、生成合并提交并推送</li>
  *   <li>GET /magic/git-sync/history：代码修改历史（按接口文件 / 全部提交 / 关键词，提交级）</li>
  *   <li>GET /magic/git-sync/history/commit：提交详情与文件版本内容（差异预览）</li>
  *   <li>POST /magic/git-sync/rollback：代码回退到指定提交（单文件或全量，生成新提交，不改写历史）</li>
@@ -106,6 +107,10 @@ public class MagicGitSyncController {
                     result.put("code", 200);
                     result.put("message", "已是最新代码，无需更新");
                     break;
+                case PUSHED:
+                    result.put("code", 200);
+                    result.put("message", "已推送此前未成功推送的本地提交");
+                    break;
                 case VALIDATION_FAILED:
                     result.put("code", 422);
                     result.put("message", "拉取的脚本存在校验问题，未加载。请修复后重试或联系提交者。");
@@ -116,7 +121,13 @@ public class MagicGitSyncController {
                     break;
                 case DIRTY_LOCAL:
                     result.put("code", 409);
-                    result.put("message", "本地存在未提交的编辑器修改且远程有新提交，请先处理本地修改后再拉取");
+                    result.put("message", "本地存在未提交的编辑器修改且远程有新提交，请先点击“提交”按钮提交本地修改（若与远端更新冲突会自动打开冲突处理面板）");
+                    break;
+                case CONFLICT:
+                    result.put("code", 409);
+                    result.put("message", syncResult.getConflict() != null && syncResult.getConflict().getMessage() != null
+                            ? syncResult.getConflict().getMessage()
+                            : "本地提交与远端更新存在冲突，请在冲突处理面板中解决");
                     break;
                 default:
                     result.put("code", 500);
@@ -127,6 +138,9 @@ public class MagicGitSyncController {
             data.put("issues", syncResult.getIssues());
             MagicGitSyncProperties.PreloadCheck preloadCheck = syncProperties.getPreloadCheck();
             data.put("forceLoadEnabled", preloadCheck == null || preloadCheck.isForceLoadEnabled());
+            if (syncResult.getConflict() != null) {
+                data.put("conflict", syncResult.getConflict());
+            }
             result.put("data", data);
             log.info("MagicAPI Git 手动拉取, 操作者: {}, 结果: {}, force: {}",
                     user.getUsername(), syncResult.getStatus(), force);
@@ -205,6 +219,8 @@ public class MagicGitSyncController {
             String commitResult = magicGitSyncService.commit(user.getUsername(), message.trim());
             result.put("code", 200);
             result.put("message", commitResult);
+        } catch (GitMergeConflictException e) {
+            putConflictResult(result, e, user.getUsername());
         } catch (Exception e) {
             result.put("code", 500);
             result.put("message", "提交失败：" + e.getMessage());
@@ -214,7 +230,9 @@ public class MagicGitSyncController {
 
     /**
      * 读取本地工作区未提交的变更文件列表（提交弹窗展示本地修改的接口，供勾选部分提交）。
-     * 返回 data.files：每项含 path、changeType、changeLabel、script、entityId、name、apiPath、method。
+     * 返回 data.files：每项含 path、changeType、changeLabel、script、entityType（api/function/task/group/other）、
+     * entityTypeLabel（接口/函数/任务/分组/其他）、entityId、name、apiPath、method、updateBy（updateBy 为空时回退 createBy）；
+     * data.username 为当前登录账号（提交弹窗据此默认勾选当前账号的文件）。
      */
     @GetMapping("/magic/git-sync/local-changes")
     public Map<String, Object> localChanges(@RequestHeader(value = TOKEN_HEADER, required = false) String token) {
@@ -228,6 +246,7 @@ public class MagicGitSyncController {
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("files", changes);
             data.put("total", changes.size());
+            data.put("username", user.getUsername());
             result.put("code", 200);
             result.put("data", data);
         } catch (IllegalStateException e) {
@@ -303,6 +322,8 @@ public class MagicGitSyncController {
             result.put("message", commitResult);
             log.info("MagicAPI Git 选择性提交成功, 操作者: {}, 文件数: {}, 文件: {}",
                     user.getUsername(), files.size(), files);
+        } catch (GitMergeConflictException e) {
+            putConflictResult(result, e, user.getUsername());
         } catch (IllegalArgumentException | IllegalStateException e) {
             result.put("code", 400);
             result.put("message", e.getMessage());
@@ -313,6 +334,85 @@ public class MagicGitSyncController {
                     user.getUsername(), files.size(), e.getMessage());
         }
         return result;
+    }
+
+    /**
+     * 解决 Git 合并冲突并推送：请求体 {message?, resolutions:[{path, content, deleted}]}，
+     * 后端重新拉取、合并、按解决方案覆盖冲突文件、生成合并提交并推送，成功后刷新已加载接口。
+     * 若远端在解决期间又有新提交导致冲突变化，返回 code 409 与最新冲突数据，由冲突面板刷新后重新解决。
+     */
+    @PostMapping("/magic/git-sync/resolve-merge")
+    public Map<String, Object> gitResolveMerge(@RequestHeader(value = TOKEN_HEADER, required = false) String token,
+                                               @RequestBody(required = false) Map<String, Object> body) {
+        Map<String, Object> result = new HashMap<>();
+        MagicUser user = currentUser(token);
+        if (user == null) {
+            return unauthorized(result);
+        }
+        String message = body == null || body.get("message") == null ? null : String.valueOf(body.get("message"));
+        List<GitMergeConflictException.MergeResolution> resolutions = parseResolutions(body == null ? null : body.get("resolutions"));
+        if (resolutions.isEmpty()) {
+            result.put("code", 400);
+            result.put("message", "请提供冲突文件的解决结果");
+            return result;
+        }
+        try {
+            String resolveResult = magicGitSyncService.resolveMergeConflict(user.getUsername(), message, resolutions);
+            result.put("code", 200);
+            result.put("message", resolveResult);
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("status", "RESOLVED");
+            result.put("data", data);
+            log.info("MagicAPI Git 合并冲突解决成功, 操作者: {}, 文件数: {}", user.getUsername(), resolutions.size());
+        } catch (GitMergeConflictException e) {
+            putConflictResult(result, e, user.getUsername());
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            result.put("code", 400);
+            result.put("message", e.getMessage());
+        } catch (Exception e) {
+            result.put("code", 500);
+            result.put("message", "解决冲突失败：" + e.getMessage());
+            log.warn("MagicAPI Git 解决合并冲突失败, 操作者: {}, 原因: {}", user.getUsername(), e.getMessage());
+        }
+        return result;
+    }
+
+    /** 填充合并冲突响应：code 409 + data.status=CONFLICT + 结构化冲突数据 */
+    private void putConflictResult(Map<String, Object> result, GitMergeConflictException e, String username) {
+        result.put("code", 409);
+        result.put("message", e.getMessage());
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("status", "CONFLICT");
+        data.put("conflict", e.getConflict());
+        result.put("data", data);
+        log.info("MagicAPI Git 遇到合并冲突，等待冲突面板解决, 操作者: {}, 冲突文件数: {}", username,
+                e.getConflict() == null ? 0 : e.getConflict().getFiles().size());
+    }
+
+    /** 解析前端提交的冲突解决结果列表 */
+    private List<GitMergeConflictException.MergeResolution> parseResolutions(Object value) {
+        List<GitMergeConflictException.MergeResolution> list = new ArrayList<>();
+        if (!(value instanceof List)) {
+            return list;
+        }
+        for (Object item : (List<?>) value) {
+            if (!(item instanceof Map)) {
+                continue;
+            }
+            Map<?, ?> map = (Map<?, ?>) item;
+            String path = map.get("path") == null ? null : String.valueOf(map.get("path")).trim();
+            if (path == null || path.isEmpty()) {
+                continue;
+            }
+            GitMergeConflictException.MergeResolution resolution = new GitMergeConflictException.MergeResolution();
+            resolution.setPath(path);
+            resolution.setContent(map.get("content") == null ? "" : String.valueOf(map.get("content")));
+            Object deleted = map.get("deleted");
+            resolution.setDeleted(deleted instanceof Boolean
+                    ? (Boolean) deleted : "true".equalsIgnoreCase(String.valueOf(deleted)));
+            list.add(resolution);
+        }
+        return list;
     }
 
     /**

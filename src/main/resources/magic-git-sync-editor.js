@@ -14,8 +14,9 @@
  *     鼠标悬停显示文字说明，操作中图标变蓝。
  *  3. 同步鉴权：复用编辑器登录态，从本地存储读取登录 token 放入 Magic-Token 请求头，
  *     与编辑器自身请求同一套校验，无需配置任何秘钥。
- *  4. 导出弹窗模糊搜索：仅在原生"导出"弹窗（magic-dialog + magic-resource-choose）打开时，
- *     于弹窗内容顶部注入搜索框，对接口/分组条目按关键词（空格分隔多个）实时过滤。
+ *  4. 导出弹窗模糊搜索与自动勾选：仅在原生"导出"弹窗（magic-dialog + magic-resource-choose）打开时，
+ *     于弹窗内容顶部注入搜索框，对接口/分组条目按关键词（空格分隔多个）实时过滤；
+ *     并按资源最后修改时间默认勾选最近 7 天内修改的文件，可调整天数重新勾选。
  */
 var MAGIC_EDITOR_CONFIG = {
     title: 'magic-api'
@@ -58,6 +59,9 @@ var MAGIC_EDITOR_CONFIG = {
     var conflictBatchRunning = false;
     var conflictComposerOpen = false;   // 冲突块“自由组合”行级挑选弹窗是否打开（打开时主面板不响应 Esc）
     var conflictComposerCloser = null;  // 关闭“自由组合”弹窗的方法（主面板关闭时一并关闭）
+    // Git 合并冲突（本地提交 ↔ 远端更新）状态：由后端 409 CONFLICT 响应驱动，逐个收集解决结果后统一提交
+    var gitMergeContext = null;         // { remoteBranch, localCommit, remoteCommit, message }
+    var gitMergeResolutions = [];       // 已解决文件的提交结果 [{ path, content, deleted }]
 
     // Git 拉取符号：向下箭头 + 底部托盘，细线描边风格（与工具栏原生图标线宽一致）
     // 注：编辑器全局 CSS 有 .magic-icon>*{fill:...} 规则，会覆盖 fill 表现属性，故用内联 style 保证着色正确
@@ -475,7 +479,8 @@ var MAGIC_EDITOR_CONFIG = {
         return b;
     }
 
-    // 提交弹窗（选择性提交）：加载本地工作区未提交的变更文件（接口），默认全选；
+    // 提交弹窗（选择性提交）：加载本地工作区未提交的变更文件（接口/函数/任务/分组/其他），默认勾选当前账号修改的文件
+    // （归属人优先取文件头 updateBy，为空时回退 createBy，与登录账号一致；无法识别账号时默认全选）；
     // 取消勾选后仅提交选中文件，未勾选文件保留在服务器本地工作区；确认后调用选择性提交接口
     function showCommitDialog() {
         if (dialogShown || committing) {
@@ -788,6 +793,7 @@ var MAGIC_EDITOR_CONFIG = {
                 return;
             }
             var labels = { add: '新增', modify: '修改', delete: '删除', conflict: '冲突' };
+            var kindLabels = { api: '接口', function: '函数', task: '任务', group: '分组', other: '其他' };
             for (var i = 0; i < files.length; i++) {
                 (function (f) {
                     var row = document.createElement('div');
@@ -829,6 +835,14 @@ var MAGIC_EDITOR_CONFIG = {
                     tag.className = 'mg-commit-tag mg-commit-tag-' + type;
                     tag.textContent = f.changeLabel || labels[type];
                     line.appendChild(tag);
+                    // 实体类型徽标：区分接口 / 函数 / 任务 / 分组 / 其他
+                    var kind = String(f.entityType || '').toLowerCase();
+                    if (kindLabels[kind]) {
+                        var kindEl = document.createElement('span');
+                        kindEl.className = 'mg-commit-kind mg-commit-kind-' + kind;
+                        kindEl.textContent = f.entityTypeLabel || kindLabels[kind];
+                        line.appendChild(kindEl);
+                    }
                     var nameEl = document.createElement('span');
                     nameEl.className = 'mg-commit-name';
                     nameEl.textContent = f.name || f.path;
@@ -838,6 +852,12 @@ var MAGIC_EDITOR_CONFIG = {
                         apiEl.className = 'mg-commit-api';
                         apiEl.textContent = (f.method ? f.method + ' ' : '') + (f.apiPath || '');
                         line.appendChild(apiEl);
+                    }
+                    if (f.updateBy) {
+                        var authorEl = document.createElement('span');
+                        authorEl.className = 'mg-commit-api';
+                        authorEl.textContent = '修改人 ' + f.updateBy;
+                        line.appendChild(authorEl);
                     }
                     info.appendChild(line);
                     var pathEl = document.createElement('div');
@@ -894,16 +914,29 @@ var MAGIC_EDITOR_CONFIG = {
                     return;
                 }
                 var listData = (data.data && data.data.files) || [];
+                var currentUser = (data.data && data.data.username) ? String(data.data.username) : '';
                 files = [];
                 selected = {};
+                var ownCount = 0;
                 for (var i = 0; i < listData.length; i++) {
                     var item = listData[i];
                     if (!item || !item.path) {
                         continue;
                     }
                     files.push(item);
-                    // 默认全选
-                    selected[item.path] = true;
+                    // 默认勾选当前账号修改的文件（归属人取文件头 updateBy，为空时回退 createBy，与当前登录账号一致）；
+                    // 无法识别当前账号时保持默认全选，避免无登录/旧数据场景下无可选项
+                    if (!currentUser || (item.updateBy && String(item.updateBy) === currentUser)) {
+                        selected[item.path] = true;
+                        if (currentUser) {
+                            ownCount++;
+                        }
+                    }
+                }
+                if (currentUser) {
+                    sub.textContent = files.length > 0 && ownCount === 0
+                        ? '当前账号（' + currentUser + '）没有修改的文件，请手动勾选要提交的文件。'
+                        : '默认勾选当前账号（' + currentUser + '）修改的文件，未勾选的保留在本地。';
                 }
                 renderList('');
                 refreshState();
@@ -957,8 +990,9 @@ var MAGIC_EDITOR_CONFIG = {
 
     // ===================== 保存冲突检测：版本跟踪与 XHR 拦截 =====================
     // 与后端 GitSyncVersionUtils 完全一致的版本哈希（FNV-1a 32 位，8 位十六进制）：
-    // 字段顺序 id,name,path,method,script，字段间以 0x01 分隔，每字符先低字节后高字节
-    var openVersions = {};   // 接口 id -> { version: 打开/最近保存时的版本哈希, script: 对应脚本 }
+    // 字段顺序 id,name,path,method,script，字段间以 0x01 分隔，每字符先低字节后高字节；
+    // script 参与哈希前统一换行符（CRLF/CR -> LF）
+    var openVersions = {};   // 接口 id -> { version: 打开/最近保存时的版本哈希, script: 对应脚本, meta: 名称/路径/方法 }
     var forceSaveIds = {};   // 接口 id -> true：冲突面板确认覆盖后，下一次保存携带强制头
 
     function rot13(s) {
@@ -996,6 +1030,15 @@ var MAGIC_EDITOR_CONFIG = {
         return Math.imul(h, 0x01000193) >>> 0;
     }
 
+    // 脚本换行符归一化（与后端 GitSyncVersionUtils.normalizeScript 一致）：
+    // 磁盘 .ms 文件可能被 Git 转为 CRLF，而 Monaco 编辑器内容始终为 LF，仅换行符不同不算内容变更
+    function normalizeScriptForVersion(s) {
+        if (s === null || s === undefined) {
+            return null;
+        }
+        return String(s).replace(/\r\n?/g, '\n');
+    }
+
     function versionOfEntity(e) {
         var h = 0x811c9dc5;
         h = fnvString(h, e.id);
@@ -1006,8 +1049,31 @@ var MAGIC_EDITOR_CONFIG = {
         h = fnvByte(h, 1);
         h = fnvString(h, e.method);
         h = fnvByte(h, 1);
-        h = fnvString(h, e.script);
+        h = fnvString(h, normalizeScriptForVersion(e.script));
         return ('00000000' + (h >>> 0).toString(16)).slice(-8);
+    }
+
+    function versionMetaOf(e) {
+        if (!e || typeof e !== 'object') {
+            return null;
+        }
+        return {
+            name: e.name != null ? String(e.name) : '',
+            path: e.path != null ? String(e.path) : '',
+            method: e.method != null ? String(e.method) : ''
+        };
+    }
+
+    // 记录打开/保存后的版本基线与接口信息（用于冲突面板展示名称/路径/方法差异）
+    function rememberOpenVersion(entity) {
+        if (!entity || !entity.id) {
+            return;
+        }
+        openVersions[String(entity.id)] = {
+            version: versionOfEntity(entity),
+            script: entity.script != null ? String(entity.script) : '',
+            meta: versionMetaOf(entity)
+        };
     }
 
     // 解析编辑器保存请求体（JSON 字符串包裹的 ROT13(Base64(UTF-8 JSON))）
@@ -1318,7 +1384,7 @@ var MAGIC_EDITOR_CONFIG = {
                         }
                     }
                     entityCopy.id = newId;
-                    openVersions[newId] = { version: versionOfEntity(entityCopy), script: entityCopy.script || '' };
+                    rememberOpenVersion(entityCopy);
                 }
                 // 保存成功后同步接口信息缓存（含重命名），供代码历史解析最新文件路径
                 if (newId || id) {
@@ -1354,7 +1420,7 @@ var MAGIC_EDITOR_CONFIG = {
             finished = true;
             if (data.code === 1 && data.data && data.data.id && typeof data.data.script === 'string') {
                 var entity = data.data;
-                openVersions[String(entity.id)] = { version: versionOfEntity(entity), script: entity.script };
+                rememberOpenVersion(entity);
                 // 缓存接口信息；多标签恢复时详情响应可能乱序，按标签栏当前选中项校准 currentApi
                 var detailInfo = rememberApiInfo({
                     id: String(entity.id),
@@ -1877,10 +1943,7 @@ var MAGIC_EDITOR_CONFIG = {
             }
         }
         entityCopy.id = entry.id;
-        openVersions[entry.id] = {
-            version: versionOfEntity(entityCopy),
-            script: entityCopy.script != null ? String(entityCopy.script) : ''
-        };
+        rememberOpenVersion(entityCopy);
     }
 
     // “自由组合”行级挑选弹窗：列出某个冲突块里本地与远端的全部代码行，逐行勾选、同时使用两边的代码。
@@ -2025,8 +2088,82 @@ var MAGIC_EDITOR_CONFIG = {
         conflictComposerCloser = close;
     }
 
+    // 构造保存冲突时远端接口信息（名称/路径/方法）；旧版后端未返回 path/method 时回退到基线值
+    function conflictRemoteMeta(info, fallback) {
+        var remote = info && info.remote ? info.remote : {};
+        var fb = fallback || {};
+        return {
+            name: remote.name != null ? String(remote.name)
+                : (info && info.name != null ? String(info.name) : (fb.name != null ? String(fb.name) : '')),
+            path: remote.path != null ? String(remote.path) : (fb.path != null ? String(fb.path) : ''),
+            method: remote.method != null ? String(remote.method) : (fb.method != null ? String(fb.method) : '')
+        };
+    }
+
+    // 接口信息（名称/路径/方法）差异提示条：脚本三栏一致但元信息不同时展示，避免面板看起来“完全相同”
+    function buildMetaDiffBar(entry) {
+        entry.useRemoteMeta = false;
+        if (entry.gitMerge) {
+            return null;
+        }
+        var local = entry.localMeta || {};
+        var remote = entry.remoteMeta || {};
+        var base = entry.baseMeta || null;
+        var fields = [
+            { key: 'name', label: '名称' },
+            { key: 'path', label: '路径' },
+            { key: 'method', label: '方法' }
+        ];
+        var diffs = [];
+        for (var i = 0; i < fields.length; i++) {
+            var f = fields[i];
+            var lv = local[f.key] != null ? String(local[f.key]) : '';
+            var rv = remote[f.key] != null ? String(remote[f.key]) : '';
+            if (lv !== rv) {
+                diffs.push({
+                    label: f.label,
+                    base: base && base[f.key] != null ? String(base[f.key]) : null,
+                    local: lv,
+                    remote: rv
+                });
+            }
+        }
+        if (diffs.length === 0) {
+            return null;
+        }
+        var bar = document.createElement('div');
+        bar.style.cssText = 'flex-shrink:0;margin-bottom:8px;padding:8px 10px;border-radius:4px;'
+            + 'background:rgba(230,162,60,0.14);border:1px solid rgba(230,162,60,0.45);font-size:12px;line-height:1.7;';
+        var head = document.createElement('div');
+        head.style.cssText = 'font-weight:600;margin-bottom:2px;';
+        head.textContent = '接口信息与远端最新不同（脚本内容之外还有 ' + diffs.length + ' 项差异）：';
+        bar.appendChild(head);
+        for (var j = 0; j < diffs.length; j++) {
+            var d = diffs[j];
+            var row = document.createElement('div');
+            row.textContent = d.label + '：基线「' + (d.base == null ? '未知' : d.base) + '」→ 我的修改「' + d.local
+                + '」，远端最新「' + d.remote + '」';
+            bar.appendChild(row);
+        }
+        var useLabel = document.createElement('label');
+        useLabel.style.cssText = 'display:inline-flex;align-items:center;gap:4px;margin-top:4px;cursor:pointer;user-select:none;';
+        var cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = false;
+        cb.onchange = function () {
+            entry.useRemoteMeta = !!cb.checked;
+        };
+        var span = document.createElement('span');
+        span.textContent = '保存时采用远端的接口信息（保留他人对名称/路径/方法的修改）';
+        useLabel.appendChild(cb);
+        useLabel.appendChild(span);
+        bar.appendChild(useLabel);
+        return { el: bar, count: diffs.length };
+    }
+
     // 构建单个冲突文件的主视图（三栏差异 + 合并编辑区 + 当前文件操作按钮）
     function buildConflictMain(entry, actions) {
+        var isGitMerge = !!entry.gitMerge;
         var baseScript = entry.baseScript || '';
         var localScript = entry.localScript || '';
         var remoteScript = entry.remoteScript || '';
@@ -2050,16 +2187,32 @@ var MAGIC_EDITOR_CONFIG = {
         header.style.cssText = 'flex-shrink:0;margin-bottom:8px;';
         var title = document.createElement('div');
         title.className = 'mg-dlg-title';
-        title.textContent = '保存冲突：' + (entry.interfacePath || entry.id);
+        title.textContent = (isGitMerge ? (entry.autoMerged ? '自动合并待确认：' : '合并冲突：') : '保存冲突：') + (entry.interfacePath || entry.id);
         var sub = document.createElement('div');
         var by = entry.latestUpdateBy ? '，最后修改人：' + entry.latestUpdateBy : '';
         var time = entry.latestUpdateTime ? '，时间：' + entry.latestUpdateTime : '';
         sub.className = 'mg-dlg-sub';
-        sub.textContent = '该接口已被他人修改，你的保存未生效。未冲突的改动已自动合并；冲突块可在右侧逐块选择或直接编辑下方合并结果'
-            + by + time + '。';
+        if (isGitMerge && entry.autoMerged) {
+            sub.textContent = '本地提交与远端更新都修改了该文件，但修改位置不重叠，已自动合并两边内容（无文本冲突）。请核对下方合并结果后点击“确认合并结果并提交”；如需只保留其中一侧，可分别点击“采用本地”或“采用远端”'
+                + (entry.localDeleted ? '；注意：本地已删除该文件' : '')
+                + (entry.remoteDeleted ? '；注意：远端已删除该文件' : '') + '。';
+        } else if (isGitMerge) {
+            sub.textContent = '本地提交与远端更新同时修改了该文件，需要合并两边内容。未冲突的改动已自动合并；冲突块可在右侧逐块选择或直接编辑下方合并结果'
+                + (entry.localDeleted ? '；注意：本地已删除该文件' : '')
+                + (entry.remoteDeleted ? '；注意：远端已删除该文件' : '') + '。';
+        } else {
+            sub.textContent = '该接口已被他人修改，你的保存未生效。未冲突的改动已自动合并；冲突块可在右侧逐块选择或直接编辑下方合并结果'
+                + by + time + '。';
+        }
         header.appendChild(title);
         header.appendChild(sub);
         main.appendChild(header);
+
+        var metaBar = buildMetaDiffBar(entry);
+        var metaDiffCount = metaBar ? metaBar.count : 0;
+        if (metaBar) {
+            main.appendChild(metaBar.el);
+        }
 
         var cols = document.createElement('div');
         cols.style.cssText = 'flex:1;min-height:0;display:flex;gap:8px;';
@@ -2229,9 +2382,13 @@ var MAGIC_EDITOR_CONFIG = {
                 }
             }
             if (conflictCount === 0) {
-                mergeTip.textContent = autoCount > 0
-                    ? '没有冲突块，未冲突的修改（' + autoCount + ' 处）已自动合并到结果中'
-                    : '本地与远端修改完全一致，无需选择';
+                if (autoCount > 0) {
+                    mergeTip.textContent = '没有冲突块，未冲突的修改（' + autoCount + ' 处）已自动合并到结果中';
+                } else if (metaDiffCount > 0) {
+                    mergeTip.textContent = '脚本内容一致，差异仅在接口信息（名称/路径/方法），请确认上方接口信息采用哪一侧';
+                } else {
+                    mergeTip.textContent = '本地内容与远端最新完全一致，点击“应用合并结果并保存”即可同步版本';
+                }
             } else {
                 mergeTip.textContent = '冲突块 ' + conflictCount + ' 个：本地 ' + localCount + ' / 远端 ' + remoteCount
                     + (bothCount ? ' / 都保留 ' + bothCount : '')
@@ -2327,10 +2484,19 @@ var MAGIC_EDITOR_CONFIG = {
 
         var cancelBtn = makeDialogBtn('取消', false);
         cancelBtn.onclick = function () { actions.cancel(); };
-        // 选项1：保留我的修改并覆盖（二次确认）
-        var keepBtn = makeDialogBtn('保留我的修改并覆盖', false, true);
+        // 选项1：保留我的修改并覆盖（二次确认；合并冲突时为采用本地提交版本）
+        var keepBtn = makeDialogBtn(isGitMerge ? '采用本地（我的提交）' : '保留我的修改并覆盖', false, true);
         keepBtn.onclick = function () {
             if (entry.resolving || conflictBatchRunning) {
+                return;
+            }
+            if (isGitMerge) {
+                showConfirmDialog('将采用本地提交的版本作为该文件的合并结果并推送到远端，继续？', function () {
+                    if (conflictBatchRunning || entry.resolving) {
+                        return;
+                    }
+                    actions.resolveGit(entry, { deleted: !!entry.localDeleted, content: entry.localDeleted ? '' : entry.localScript });
+                });
                 return;
             }
             showConfirmDialog('将覆盖他人已提交的变更且无法自动恢复，继续？', function () {
@@ -2352,10 +2518,19 @@ var MAGIC_EDITOR_CONFIG = {
                 });
             });
         };
-        // 选项2：放弃我的修改，加载最新（二次确认）
-        var discardBtn = makeDialogBtn('放弃我的修改，加载最新', false);
+        // 选项2：放弃我的修改，加载最新（二次确认；合并冲突时为采用远端版本）
+        var discardBtn = makeDialogBtn(isGitMerge ? '采用远端（他人更新）' : '放弃我的修改，加载最新', false);
         discardBtn.onclick = function () {
             if (entry.resolving || conflictBatchRunning) {
+                return;
+            }
+            if (isGitMerge) {
+                showConfirmDialog('将采用远端更新的版本作为该文件的合并结果并推送到远端，继续？', function () {
+                    if (conflictBatchRunning || entry.resolving) {
+                        return;
+                    }
+                    actions.resolveGit(entry, { deleted: !!entry.remoteDeleted, content: entry.remoteDeleted ? '' : entry.remoteScript });
+                });
                 return;
             }
             showConfirmDialog('未保存的修改将丢失，放弃并加载最新？', function () {
@@ -2365,10 +2540,18 @@ var MAGIC_EDITOR_CONFIG = {
                 actions.resolve(entry, true, '已放弃本地修改');
             });
         };
-        // 选项3：应用合并结果并保存（手动合并）：保存成功刷新版本；多个冲突时继续处理下一个
-        var mergeBtn = makeDialogBtn('应用合并结果并保存', true);
+        // 选项3：应用合并结果并保存（手动合并；合并冲突时为应用合并结果并提交推送）
+        var mergeBtnText = isGitMerge
+            ? (entry.autoMerged ? '确认合并结果并提交' : '应用合并结果并提交')
+            : '应用合并结果并保存';
+        var mergeBtn = makeDialogBtn(mergeBtnText, true);
         mergeBtn.onclick = function () {
             if (entry.resolving || conflictBatchRunning) {
+                return;
+            }
+            if (isGitMerge) {
+                entry.mergeText = mergeEditor.value;
+                actions.resolveGit(entry, { deleted: false, content: mergeEditor.value });
                 return;
             }
             var merged = mergeEditor.value;
@@ -2381,6 +2564,17 @@ var MAGIC_EDITOR_CONFIG = {
             }
             entityCopy.id = entry.id;
             entityCopy.script = merged;
+            if (entry.useRemoteMeta && entry.remoteMeta) {
+                if (entry.remoteMeta.name != null) {
+                    entityCopy.name = entry.remoteMeta.name;
+                }
+                if (entry.remoteMeta.path != null) {
+                    entityCopy.path = entry.remoteMeta.path;
+                }
+                if (entry.remoteMeta.method != null) {
+                    entityCopy.method = entry.remoteMeta.method;
+                }
+            }
             var payload;
             try {
                 payload = encodeSaveBody(entityCopy);
@@ -2395,7 +2589,7 @@ var MAGIC_EDITOR_CONFIG = {
                 return resp.json();
             }).then(function (data) {
                 if (data && data.code === 1) {
-                    openVersions[entry.id] = { version: versionOfEntity(entityCopy), script: merged };
+                    rememberOpenVersion(entityCopy);
                     actions.resolve(entry, true, '已保存合并结果');
                     return;
                 }
@@ -2433,7 +2627,9 @@ var MAGIC_EDITOR_CONFIG = {
                     btns[j].el.disabled = busy;
                 }
             }
-            mergeBtn.innerText = busy ? '保存中...' : '应用合并结果并保存';
+            mergeBtn.innerText = busy
+                ? (isGitMerge ? '提交中...' : '保存中...')
+                : mergeBtnText;
         }
         entry.setBusy = setBusy;
         return main;
@@ -2486,6 +2682,10 @@ var MAGIC_EDITOR_CONFIG = {
         var api = null;
 
         function collectReloadId(id) {
+            // 合并冲突条目使用内部 id（git-merge:路径），不作为编辑器刷新后恢复的标签 id
+            if (id == null || String(id).indexOf('git-merge:') === 0) {
+                return;
+            }
             if (reloadIds.indexOf(id) === -1) {
                 reloadIds.push(id);
             }
@@ -2506,6 +2706,9 @@ var MAGIC_EDITOR_CONFIG = {
             }
             if (entry.name) {
                 parts.push(entry.name);
+            }
+            if (entry.autoMerged) {
+                parts.push('自动合并待确认');
             }
             entry.sideSubEl.textContent = parts.length ? parts.join(' · ') : '待解决冲突';
         }
@@ -2537,13 +2740,19 @@ var MAGIC_EDITOR_CONFIG = {
 
         function refreshSidebar() {
             listEl.innerHTML = '';
+            var autoCount = 0;
             for (var i = 0; i < conflictQueue.length; i++) {
                 var e = conflictQueue[i];
+                if (e.autoMerged) {
+                    autoCount++;
+                }
                 ensureSideItem(e);
                 e.sideItem.className = 'mg-conflict-item' + (e.id === activeId ? ' mg-conflict-active' : '');
                 listEl.appendChild(e.sideItem);
             }
-            sideTitle.textContent = '冲突文件（' + conflictQueue.length + ' 个待解决）';
+            sideTitle.textContent = autoCount > 0
+                ? '冲突文件（' + conflictQueue.length + ' 个待处理，含 ' + autoCount + ' 个自动合并待确认）'
+                : '冲突文件（' + conflictQueue.length + ' 个待解决）';
             var disabled = conflictQueue.length === 0 || conflictBatchRunning;
             keepAllBtn.disabled = disabled;
             discardAllBtn.disabled = disabled;
@@ -2588,8 +2797,12 @@ var MAGIC_EDITOR_CONFIG = {
             }
         }
 
-        function finishPanel() {
+        function finishPanel(failedText) {
+            hideBusy();
             if (closed) {
+                if (failedText) {
+                    showToast(failedText, true);
+                }
                 return;
             }
             closed = true;
@@ -2607,6 +2820,10 @@ var MAGIC_EDITOR_CONFIG = {
             conflictBatchRunning = false;
             conflictQueue.length = 0;
             conflictEntryMap = {};
+            if (failedText) {
+                showToast(failedText, true);
+                return;
+            }
             if (reloadNeeded) {
                 notifyAndReload('冲突已全部处理，正在刷新编辑器...', reloadIds);
             } else {
@@ -2633,6 +2850,9 @@ var MAGIC_EDITOR_CONFIG = {
             conflictBatchRunning = false;
             conflictQueue.length = 0;
             conflictEntryMap = {};
+            // 取消关闭时丢弃未提交的合并冲突解决结果（本地提交与远端更新均保留，可重新拉取再次进入面板）
+            gitMergeContext = null;
+            gitMergeResolutions = [];
             showToast('已关闭冲突处理，未解决的修改仍保留', false);
         }
 
@@ -2658,7 +2878,11 @@ var MAGIC_EDITOR_CONFIG = {
             }
             removeEntryQuiet(entry);
             if (conflictQueue.length === 0) {
-                finishPanel();
+                if (gitMergeResolutions.length > 0 && gitMergeContext) {
+                    submitGitMergeResolutions();
+                } else {
+                    finishPanel();
+                }
                 return;
             }
             if (activeId === entry.id || !conflictEntryMap[activeId]) {
@@ -2675,11 +2899,123 @@ var MAGIC_EDITOR_CONFIG = {
             }
         }
 
+        // 收集合并冲突文件的选择结果（逐个追加，全部收集完后统一提交后端合并推送）
+        function collectGitResolution(entry, resolution) {
+            entry.resolution = resolution;
+            gitMergeResolutions.push({
+                path: entry.filePath,
+                content: resolution.deleted ? '' : (resolution.content || ''),
+                deleted: !!resolution.deleted
+            });
+            if (entry.reloadId) {
+                collectReloadId(entry.reloadId);
+            }
+            removeEntryQuiet(entry);
+        }
+
+        // 解决单个合并冲突文件：队列全部解决后提交后端合并推送，否则继续处理下一个
+        function resolveGitEntry(entry, resolution) {
+            if (closed || conflictEntryMap[entry.id] !== entry) {
+                return;
+            }
+            collectGitResolution(entry, resolution);
+            if (conflictQueue.length === 0) {
+                submitGitMergeResolutions();
+                return;
+            }
+            if (activeId === entry.id || !conflictEntryMap[activeId]) {
+                activeId = null;
+            }
+            if (activeId) {
+                activate(activeId);
+            } else {
+                activate(conflictQueue[0].id);
+            }
+            refreshSidebar();
+            showToast('已选择处理方式，剩余 ' + conflictQueue.length + ' 个冲突文件', false);
+        }
+
+        // 用最新冲突数据重新填充冲突队列（解决期间远端又有新提交导致冲突变化时）
+        function refillGitConflictEntries(conflict) {
+            var newEntries = buildGitMergeEntries(conflict);
+            for (var i = 0; i < newEntries.length; i++) {
+                var e = newEntries[i];
+                conflictQueue.push(e);
+                conflictEntryMap[e.id] = e;
+                collectReloadId(e.reloadId);
+            }
+            activeId = null;
+            refreshSidebar();
+            if (conflictQueue.length > 0) {
+                activate(conflictQueue[0].id);
+            }
+        }
+
+        // 提交全部合并冲突解决结果：后端重新合并、生成合并提交并推送
+        function submitGitMergeResolutions() {
+            if (closed) {
+                return;
+            }
+            var ctx = gitMergeContext || {};
+            showBusy('正在合并并推送...');
+            fetch('../git-sync/resolve-merge', {
+                method: 'POST',
+                headers: {
+                    'Magic-Token': getMagicToken(),
+                    'Content-Type': 'application/json;charset=UTF-8'
+                },
+                body: JSON.stringify({
+                    message: ctx.message || '解决冲突并合并远端更新',
+                    resolutions: gitMergeResolutions.slice()
+                })
+            }).then(function (resp) {
+                return resp.json();
+            }).then(function (data) {
+                if (data && data.code === 200) {
+                    gitMergeContext = null;
+                    gitMergeResolutions = [];
+                    reloadNeeded = true;
+                    finishPanel();
+                    return;
+                }
+                if (data && data.code === 409 && data.data && data.data.conflict) {
+                    // 远端又有新提交导致冲突变化：按最新冲突重新展示，让用户重新解决
+                    var newConflict = data.data.conflict;
+                    gitMergeContext = {
+                        remoteBranch: newConflict.remoteBranch || '',
+                        localCommit: newConflict.localCommit || '',
+                        remoteCommit: newConflict.remoteCommit || '',
+                        afterLocalCommit: !!newConflict.afterLocalCommit,
+                        message: newConflict.commitMessage || '解决冲突并合并远端更新'
+                    };
+                    gitMergeResolutions = [];
+                    hideBusy();
+                    if (closed) {
+                        handleMergeConflict(newConflict, data.message);
+                        return;
+                    }
+                    refillGitConflictEntries(newConflict);
+                    showToast(data.message || '远端又有新提交，请按最新内容重新解决冲突', true);
+                    return;
+                }
+                gitMergeContext = null;
+                gitMergeResolutions = [];
+                finishPanel((data && data.message) ? data.message : '解决冲突并提交失败，请重试');
+            }).catch(function (err) {
+                gitMergeContext = null;
+                gitMergeResolutions = [];
+                finishPanel('提交合并结果失败：' + err.message);
+            });
+        }
+
         function reConflict(entry, info, mergedEntity, payload, headers) {
             if (closed || conflictEntryMap[entry.id] !== entry) {
                 return;
             }
             entry.baseScript = entry.remoteScript;
+            entry.baseMeta = entry.remoteMeta || entry.baseMeta || null;
+            entry.remoteMeta = conflictRemoteMeta(info, entry.localMeta);
+            entry.localMeta = versionMetaOf(mergedEntity);
             entry.baseVersion = info.baseVersion || entry.latestVersion;
             entry.latestVersion = info.latestVersion;
             entry.latestUpdateBy = info.latestUpdateBy;
@@ -2717,7 +3053,22 @@ var MAGIC_EDITOR_CONFIG = {
                 return;
             }
             var list = conflictQueue.slice();
-            showConfirmDialog('用本地修改覆盖远端最新（' + list.length + ' 个文件），且无法自动恢复，继续？', function () {
+            var gitCount = 0;
+            for (var t = 0; t < list.length; t++) {
+                if (list[t].gitMerge) {
+                    gitCount++;
+                }
+            }
+            var saveCount = list.length - gitCount;
+            var keepConfirmText;
+            if (saveCount === 0) {
+                keepConfirmText = '全部采用本地（我的提交）解决 ' + gitCount + ' 个冲突文件，并生成合并提交推送到远端，继续？';
+            } else if (gitCount === 0) {
+                keepConfirmText = '用本地修改覆盖远端最新（' + list.length + ' 个文件），且无法自动恢复，继续？';
+            } else {
+                keepConfirmText = '对 ' + saveCount + ' 个文件用本地修改覆盖远端，对 ' + gitCount + ' 个合并冲突文件采用本地提交，继续？';
+            }
+            showConfirmDialog(keepConfirmText, function () {
                 if (closed) {
                     return;
                 }
@@ -2725,6 +3076,13 @@ var MAGIC_EDITOR_CONFIG = {
                 for (var b = 0; b < conflictQueue.length; b++) {
                     if (conflictQueue[b].setBusy) {
                         conflictQueue[b].setBusy(true);
+                    }
+                }
+                // 合并冲突条目：直接收集本地提交版本作为解决结果
+                for (var g = list.length - 1; g >= 0; g--) {
+                    var gentry = list[g];
+                    if (gentry.gitMerge && conflictEntryMap[gentry.id] === gentry) {
+                        collectGitResolution(gentry, { deleted: !!gentry.localDeleted, content: gentry.localDeleted ? '' : gentry.localScript });
                     }
                 }
                 refreshSidebar();
@@ -2739,7 +3097,11 @@ var MAGIC_EDITOR_CONFIG = {
                     if (i >= list.length) {
                         conflictBatchRunning = false;
                         if (conflictQueue.length === 0) {
-                            finishPanel();
+                            if (gitMergeResolutions.length > 0 && gitMergeContext) {
+                                submitGitMergeResolutions();
+                            } else {
+                                finishPanel();
+                            }
                             return;
                         }
                         refreshSidebar();
@@ -2748,7 +3110,7 @@ var MAGIC_EDITOR_CONFIG = {
                         return;
                     }
                     var entry = list[i++];
-                    if (conflictEntryMap[entry.id] !== entry) {
+                    if (entry.gitMerge || conflictEntryMap[entry.id] !== entry) {
                         step();
                         return;
                     }
@@ -2780,12 +3142,33 @@ var MAGIC_EDITOR_CONFIG = {
             if (conflictBatchRunning || conflictQueue.length === 0) {
                 return;
             }
-            showConfirmDialog('放弃 ' + conflictQueue.length + ' 个冲突文件的本地修改并加载远端最新？修改将丢失。', function () {
+            var list = conflictQueue.slice();
+            var hasGitMerge = false;
+            for (var t = 0; t < list.length; t++) {
+                if (list[t].gitMerge) {
+                    hasGitMerge = true;
+                    break;
+                }
+            }
+            var discardConfirmText = hasGitMerge
+                ? '全部采用远端（他人更新）处理 ' + list.length + ' 个冲突文件，并生成合并提交推送到远端？冲突文件的本地版本将被远端版本替代。'
+                : '放弃 ' + conflictQueue.length + ' 个冲突文件的本地修改并加载远端最新？修改将丢失。';
+            showConfirmDialog(discardConfirmText, function () {
                 if (closed) {
                     return;
                 }
+                // 合并冲突条目：直接收集远端版本作为解决结果
+                for (var g = list.length - 1; g >= 0; g--) {
+                    var gentry = list[g];
+                    if (gentry.gitMerge && conflictEntryMap[gentry.id] === gentry) {
+                        collectGitResolution(gentry, { deleted: !!gentry.remoteDeleted, content: gentry.remoteDeleted ? '' : gentry.remoteScript });
+                    }
+                }
                 var ids = reloadIds.slice();
                 for (var i = 0; i < conflictQueue.length; i++) {
+                    if (conflictQueue[i].gitMerge) {
+                        continue;
+                    }
                     if (ids.indexOf(conflictQueue[i].id) === -1) {
                         ids.push(conflictQueue[i].id);
                     }
@@ -2795,12 +3178,17 @@ var MAGIC_EDITOR_CONFIG = {
                 while (conflictQueue.length > 0) {
                     removeEntryQuiet(conflictQueue[0]);
                 }
-                finishPanel();
+                if (gitMergeResolutions.length > 0 && gitMergeContext) {
+                    submitGitMergeResolutions();
+                } else {
+                    finishPanel();
+                }
             });
         }
 
         var actions = {
             resolve: resolveEntry,
+            resolveGit: resolveGitEntry,
             reConflict: reConflict,
             cancel: onCancel
         };
@@ -2903,6 +3291,8 @@ var MAGIC_EDITOR_CONFIG = {
         var baseEntry = openVersions[id];
         var localScript = context.entity && context.entity.script != null ? String(context.entity.script) : '';
         var remoteScript = info.remote && info.remote.script != null ? String(info.remote.script) : '';
+        var localMeta = versionMetaOf(context.entity);
+        var remoteMeta = conflictRemoteMeta(info, baseEntry && baseEntry.meta);
         var existing = conflictEntryMap[id];
         if (existing) {
             existing.baseVersion = info.baseVersion || existing.baseVersion;
@@ -2915,6 +3305,9 @@ var MAGIC_EDITOR_CONFIG = {
             existing.body = context.body;
             existing.headers = context.headers;
             existing.entity = context.entity;
+            existing.baseMeta = existing.baseMeta || (baseEntry && baseEntry.meta ? baseEntry.meta : null);
+            existing.localMeta = localMeta;
+            existing.remoteMeta = remoteMeta;
             existing.interfacePath = info.interfacePath
                 || (info.method ? info.method + ' ' + info.name : (info.name || existing.interfacePath));
             if (info.name) {
@@ -2948,6 +3341,9 @@ var MAGIC_EDITOR_CONFIG = {
             body: context.body,
             headers: context.headers,
             entity: context.entity,
+            baseMeta: baseEntry && baseEntry.meta ? baseEntry.meta : null,
+            localMeta: localMeta,
+            remoteMeta: remoteMeta,
             mergeText: localScript,
             mergeDirty: false,
             resolving: false,
@@ -2960,6 +3356,92 @@ var MAGIC_EDITOR_CONFIG = {
             showConflictPanel();
         } else {
             conflictPanelApi.add(entry);
+        }
+    }
+
+    // 将后端返回的合并冲突数据（GitMergeConflictException.MergeConflict）转换为冲突面板条目
+    function buildGitMergeEntries(conflict) {
+        var files = (conflict && conflict.files) || [];
+        var entries = [];
+        for (var i = 0; i < files.length; i++) {
+            var f = files[i];
+            if (!f || !f.path) {
+                continue;
+            }
+            entries.push({
+                id: 'git-merge:' + f.path,
+                gitMerge: true,
+                filePath: f.path,
+                reloadId: f.entityId || '',
+                interfacePath: f.apiPath || (f.method ? f.method + ' ' + (f.name || f.path) : (f.name || f.path)),
+                name: f.name || '',
+                method: f.method || '',
+                baseDeleted: !!f.baseDeleted,
+                localDeleted: !!f.localDeleted,
+                remoteDeleted: !!f.remoteDeleted,
+                autoMerged: !!f.autoMerged,
+                baseScript: f.baseDeleted ? '' : (f.baseContent != null ? String(f.baseContent) : ''),
+                localScript: f.localDeleted ? '' : (f.localContent != null ? String(f.localContent) : ''),
+                remoteScript: f.remoteDeleted ? '' : (f.remoteContent != null ? String(f.remoteContent) : ''),
+                mergeText: null,
+                mergeDirty: false,
+                resolving: false,
+                mainEl: null,
+                setBusy: null
+            });
+        }
+        return entries;
+    }
+
+    // 处理 Git 合并冲突响应（拉取/提交接口返回 409 CONFLICT）：打开或刷新冲突处理面板
+    function handleMergeConflict(conflict, fallbackMessage) {
+        if (!conflict || !conflict.files || conflict.files.length === 0) {
+            showToast(fallbackMessage || '检测到 Git 合并冲突，但未能解析冲突文件，请检查本地仓库状态', true);
+            return;
+        }
+        gitMergeContext = {
+            remoteBranch: conflict.remoteBranch || '',
+            localCommit: conflict.localCommit || '',
+            remoteCommit: conflict.remoteCommit || '',
+            afterLocalCommit: !!conflict.afterLocalCommit,
+            message: conflict.commitMessage || '解决冲突并合并远端更新'
+        };
+        gitMergeResolutions = [];
+        var entries = buildGitMergeEntries(conflict);
+        for (var i = 0; i < entries.length; i++) {
+            var entry = entries[i];
+            var existing = conflictEntryMap[entry.id];
+            if (existing) {
+                // 面板打开期间冲突更新：原位刷新条目
+                existing.baseScript = entry.baseScript;
+                existing.baseDeleted = entry.baseDeleted;
+                existing.localDeleted = entry.localDeleted;
+                existing.remoteDeleted = entry.remoteDeleted;
+                existing.autoMerged = entry.autoMerged;
+                existing.remoteScript = entry.remoteScript;
+                if (!existing.mergeDirty) {
+                    existing.localScript = entry.localScript;
+                    existing.mergeText = null;
+                }
+                existing.resolving = false;
+                if (conflictPanelApi) {
+                    conflictPanelApi.refresh(existing);
+                }
+                continue;
+            }
+            conflictQueue.push(entry);
+            conflictEntryMap[entry.id] = entry;
+            if (conflictPanelApi) {
+                conflictPanelApi.add(entry);
+            }
+        }
+        if (!conflictPanelApi) {
+            showConflictPanel();
+        }
+        if (conflict.recovered) {
+            showToast('检测到上次未完成的合并冲突，已安全恢复并打开冲突处理面板', true);
+        } else if (fallbackMessage) {
+            showToast(fallbackMessage, true);
         }
     }
 
@@ -3203,6 +3685,12 @@ var MAGIC_EDITOR_CONFIG = {
             + '.mg-doc-input:focus{border-color:var(--input-focus-color,#0784de)}'
             + '.mg-doc-input::placeholder{color:var(--header-default-color,#909399);opacity:.85}'
             + '.mg-doc-hint{font-size:12px;color:var(--header-default-color,#909399);margin:0 0 8px 0;flex-shrink:0}'
+            + '.mg-doc-autopick{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--header-default-color,#909399);margin:0 0 8px 0;flex-shrink:0}'
+            + '.mg-doc-autopick-input{width:52px;height:24px;line-height:24px;box-sizing:border-box;padding:0 4px;font-size:12px;font-family:inherit;outline:none;text-align:center;'
+            + 'border:1px solid var(--input-border-color,#bdbdbd);border-radius:var(--input-border-radius,2px);'
+            + 'background:var(--input-background-color,#fff);color:var(--main-color,#303133)}'
+            + '.mg-doc-autopick-input:focus{border-color:var(--input-focus-color,#0784de)}'
+            + '.mg-doc-autopick-tip{color:var(--header-default-color,#909399);opacity:.9}'
             + '.mg-doc-list{flex:1;min-height:0;overflow:auto;padding:4px 0;border-radius:2px;'
             + 'border:1px solid var(--table-border-color,var(--main-border-color,#bdbdbd));background:transparent}'
             + '.mg-doc-tree,.mg-doc-children{list-style:none;margin:0;padding:0}'
@@ -3223,7 +3711,6 @@ var MAGIC_EDITOR_CONFIG = {
             + '.mg-doc-arrow-collapsed svg{transform:rotate(-90deg)}'
             + '.mg-doc-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;margin:0 2px 0 0;color:var(--tree-icon-color,var(--header-default-color,#909399))}'
             + '.mg-doc-icon svg{display:block;width:15px;height:15px;fill:currentColor}'
-            + '.mg-doc-root-icon{color:var(--main-icon-color,#4c7ac2)}'
             + '.mg-doc-method{display:inline-flex;align-items:center;flex-shrink:0;margin:0 4px 0 0}'
             + '.mg-doc-method svg{display:block;height:12px}'
             + '.mg-doc-label{color:var(--resource-label-color,var(--main-color,#303133));cursor:pointer;white-space:nowrap}'
@@ -3341,6 +3828,12 @@ var MAGIC_EDITOR_CONFIG = {
             + '.mg-commit-tag-modify{background:rgba(53,116,240,.16);color:#3574F0}'
             + '.mg-commit-tag-delete{background:rgba(248,81,73,.18);color:#d9534f}'
             + '.mg-commit-tag-conflict{background:rgba(230,162,60,.2);color:#e6a23c}'
+            + '.mg-commit-kind{display:inline-block;flex-shrink:0;font-size:11px;line-height:16px;padding:0 4px;border-radius:2px;border:1px solid transparent;vertical-align:middle}'
+            + '.mg-commit-kind-api{color:#2f7fd8;border-color:rgba(53,116,240,.45);background:rgba(53,116,240,.06)}'
+            + '.mg-commit-kind-function{color:#7c5cd6;border-color:rgba(124,92,214,.45);background:rgba(124,92,214,.06)}'
+            + '.mg-commit-kind-task{color:#c77d1a;border-color:rgba(199,125,26,.45);background:rgba(199,125,26,.06)}'
+            + '.mg-commit-kind-group{color:#3c8f7a;border-color:rgba(60,143,122,.45);background:rgba(60,143,122,.06)}'
+            + '.mg-commit-kind-other{color:#8a8f99;border-color:rgba(138,143,153,.45);background:rgba(138,143,153,.06)}'
             + '.mg-commit-name{font-weight:600;color:var(--main-color,#303133);word-break:break-all}'
             + '.mg-commit-api{font-size:12px;color:var(--header-default-color,#909399);word-break:break-all}'
             + '.mg-commit-path{font-size:11px;color:var(--header-default-color,#909399);font-family:JetBrainsMono,Consolas,Menlo,monospace;margin-top:2px;word-break:break-all}'
@@ -3352,8 +3845,34 @@ var MAGIC_EDITOR_CONFIG = {
         (document.head || document.body).appendChild(style);
     }
 
+    // 与编辑器左侧资源树默认排序一致（分组在前、接口在后，同级按 name 做 zh-CN 升序），
+    // 递归应用到导出面板整棵接口树
+    function sortDocNodesByName(list) {
+        return (list || []).slice().sort(function (a, b) {
+            var an = a && a.name != null ? String(a.name) : '';
+            var bn = b && b.name != null ? String(b.name) : '';
+            return an.localeCompare(bn, 'zh-CN');
+        });
+    }
+
+    function sortDocTreeByName(tree) {
+        function sortGroup(group) {
+            if (!group) {
+                return group;
+            }
+            group.apis = sortDocNodesByName(group.apis);
+            group.children = sortDocNodesByName(group.children).map(sortGroup);
+            return group;
+        }
+        var result = tree || {};
+        result.rootApis = sortDocNodesByName(result.rootApis);
+        result.groups = sortDocNodesByName(result.groups).map(sortGroup);
+        return result;
+    }
+
     function showDocPanel(tree) {
         ensureOverlayStyle();
+        tree = sortDocTreeByName(tree || {});
         var selectedIds = {};
         var selectedGroups = {};
         var overlayHost = editorOverlayHost();
@@ -3380,14 +3899,41 @@ var MAGIC_EDITOR_CONFIG = {
         hint.textContent = '勾选分组或接口导出，不选则导出全部。';
         box.appendChild(hint);
 
+        // 按最近 N 天内修改时间自动勾选接口（默认 7 天，可修改天数后回车或点应用重新勾选）
+        var autoBar = document.createElement('div');
+        autoBar.className = 'mg-doc-autopick';
+        var autoPre = document.createElement('span');
+        autoPre.textContent = '自动勾选最近';
+        var autoDaysInput = document.createElement('input');
+        autoDaysInput.type = 'number';
+        autoDaysInput.min = '1';
+        autoDaysInput.step = '1';
+        autoDaysInput.value = '7';
+        autoDaysInput.className = 'mg-doc-autopick-input';
+        autoDaysInput.title = '输入天数后回车或点应用，按修改时间重新勾选';
+        var autoPost = document.createElement('span');
+        autoPost.textContent = '天内修改的接口';
+        var autoApplyBtn = document.createElement('button');
+        autoApplyBtn.type = 'button';
+        autoApplyBtn.className = 'mg-doc-btn';
+        autoApplyBtn.textContent = '应用';
+        autoApplyBtn.title = '按输入的天数重新自动勾选（会覆盖当前勾选）';
+        var autoTip = document.createElement('span');
+        autoTip.className = 'mg-doc-autopick-tip';
+        autoBar.appendChild(autoPre);
+        autoBar.appendChild(autoDaysInput);
+        autoBar.appendChild(autoPost);
+        autoBar.appendChild(autoApplyBtn);
+        autoBar.appendChild(autoTip);
+        box.appendChild(autoBar);
+
         var list = document.createElement('div');
         list.className = 'mg-doc-list';
 
         // 以下图标与编辑器原生导出弹窗（magic-resource-choose / magic-tree）保持一致：
-        // 箭头 arrow-bottom、文件夹 list、根节点 api 与 magic-text-icon 方法文字图标
+        // 箭头 arrow-bottom、文件夹 list 与 magic-text-icon 方法文字图标
         var ICON_ARROW = '<svg viewBox="0 0 1024 1024" aria-hidden="true"><path d="M512 693.333c-14.933 0-29.867-4.266-40.533-14.933L194.133 443.733c-27.733-23.466-29.866-64-8.533-89.6 23.467-27.733 64-29.866 89.6-8.533L512 546.133 748.8 345.6c27.733-23.467 68.267-19.2 89.6 8.533 23.467 27.734 19.2 68.267-8.533 89.6L552.533 678.4c-10.666 10.667-25.6 14.933-40.533 14.933z"/></svg>';
         var ICON_FOLDER = '<svg viewBox="0 0 1024 1024" aria-hidden="true"><path d="M876.48 247.554H540.475l-28.019-40.447c-28.676-53.324-36.215-80.893-80.893-80.893H148.436c-44.678 0-80.894 36.215-80.894 80.893V813.81c0 44.677 36.216 80.893 80.894 80.893h728.043c44.678 0 80.894-36.216 80.894-80.893V328.448c0-44.678-36.216-80.894-80.894-80.894z"/></svg>';
-        var ICON_API = '<svg viewBox="0 0 1024 1024" aria-hidden="true"><path d="M144 160h736c25.6 0 48 22.4 48 48v92.8H96V208c0-25.6 22.4-48 48-48zm16 48v48h64v-48h-64zm112 0v48h64v-48h-64zm112 0v48h64v-48h-64zm198.4 300.8h-25.6v92.8h25.6c38.4 0 54.4-9.6 54.4-44.8 0-38.4-16-48-54.4-48zM329.6 512l-35.2 102.4H368L332.8 512z"/><path d="M96 355.2v483.2c0 19.2 12.8 32 32 32h768c19.2 0 32-12.8 32-32V355.2H96zm310.4 371.2-22.4-64H278.4L256 729.6h-64L291.2 464H368l99.2 265.6h-60.8zm185.6-80h-32v83.2h-57.6V464H592c80 0 105.6 25.6 105.6 89.6-3.2 67.2-32 92.8-105.6 92.8zm211.2 80h-57.6V460.8h57.6v265.6z"/></svg>';
         var METHOD_STYLES = {
             GET: ['GET', '#0cbb52'],
             POST: ['POST', '#FFB400'],
@@ -3480,10 +4026,17 @@ var MAGIC_EDITOR_CONFIG = {
             return out;
         }
 
+        // 虚拟根节点不渲染勾选框（ctrl 为空），状态同步时判空
+        function setNodeState(node, state) {
+            if (node.ctrl) {
+                node.ctrl.setState(state);
+            }
+        }
+
         // 分组/根节点三态：后代接口全选=选中(蓝底✔)，部分=半选(蓝底─)，0=未选；仅全选的分组记入 groupIds
         function refreshNodeState(node) {
             if (node.kind === 'api') {
-                node.ctrl.setState(selectedIds[node.api.id] ? 'checked' : 'unchecked');
+                setNodeState(node, selectedIds[node.api.id] ? 'checked' : 'unchecked');
                 return;
             }
             var apiNodes = collectApiNodes(node, []);
@@ -3494,12 +4047,12 @@ var MAGIC_EDITOR_CONFIG = {
                 }
             }
             if (apiNodes.length > 0 && selected === apiNodes.length) {
-                node.ctrl.setState('checked');
+                setNodeState(node, 'checked');
                 if (node.kind === 'group') {
                     selectedGroups[node.group.id] = true;
                 }
             } else {
-                node.ctrl.setState(selected === 0 ? 'unchecked' : 'half');
+                setNodeState(node, selected === 0 ? 'unchecked' : 'half');
                 if (node.kind === 'group') {
                     delete selectedGroups[node.group.id];
                 }
@@ -3522,7 +4075,7 @@ var MAGIC_EDITOR_CONFIG = {
                 } else {
                     delete selectedIds[node.api.id];
                 }
-                node.ctrl.setState(checked ? 'checked' : 'unchecked');
+                setNodeState(node, checked ? 'checked' : 'unchecked');
                 syncAncestors(node);
                 return;
             }
@@ -3533,7 +4086,7 @@ var MAGIC_EDITOR_CONFIG = {
                 } else {
                     delete selectedIds[apiNodes[i].api.id];
                 }
-                apiNodes[i].ctrl.setState(checked ? 'checked' : 'unchecked');
+                setNodeState(apiNodes[i], checked ? 'checked' : 'unchecked');
             }
             var groupNodes = collectGroupNodes(node, []);
             for (var g = 0; g < groupNodes.length; g++) {
@@ -3542,9 +4095,9 @@ var MAGIC_EDITOR_CONFIG = {
                 } else {
                     delete selectedGroups[groupNodes[g].group.id];
                 }
-                groupNodes[g].ctrl.setState(checked ? 'checked' : 'unchecked');
+                setNodeState(groupNodes[g], checked ? 'checked' : 'unchecked');
             }
-            node.ctrl.setState(checked ? 'checked' : 'unchecked');
+            setNodeState(node, checked ? 'checked' : 'unchecked');
             if (node.kind === 'group') {
                 if (checked) {
                     selectedGroups[node.group.id] = true;
@@ -3564,7 +4117,8 @@ var MAGIC_EDITOR_CONFIG = {
                 api: opts.api || null,
                 parent: opts.parent || null,
                 hay: opts.hay || '',
-                opened: true,
+                // 默认折叠（搜索时由 applyOpenState 临时展开命中分支）
+                opened: false,
                 children: [],
                 el: null,
                 row: null,
@@ -3596,8 +4150,8 @@ var MAGIC_EDITOR_CONFIG = {
                 node.arrow = arrow;
                 row.appendChild(arrow);
                 var icon = document.createElement('span');
-                icon.className = 'mg-doc-icon' + (kind === 'root' ? ' mg-doc-root-icon' : '');
-                icon.innerHTML = kind === 'root' ? ICON_API : ICON_FOLDER;
+                icon.className = 'mg-doc-icon';
+                icon.innerHTML = ICON_FOLDER;
                 row.appendChild(icon);
             }
             var label = document.createElement('span');
@@ -3644,22 +4198,29 @@ var MAGIC_EDITOR_CONFIG = {
             }
         }
 
+        // 挂载子节点：虚拟根节点无 childrenEl，跳过 DOM 挂载（其子节点稍后直接挂到 treeEl）
+        function attachNode(parentNode, node) {
+            parentNode.children.push(node);
+            if (parentNode.childrenEl) {
+                parentNode.childrenEl.appendChild(node.el);
+            }
+            return node;
+        }
+
         function appendApiNodes(parentNode, apis) {
             if (!apis) {
                 return;
             }
             for (var i = 0; i < apis.length; i++) {
                 var api = apis[i];
-                var apiNode = makeNode('api', {
+                attachNode(parentNode, makeNode('api', {
                     depth: parentNode.depth + 1,
                     parent: parentNode,
                     api: api,
                     hay: lowerHay([api.method, api.url || '', api.path || '', api.name || '']),
                     labelText: api.name || '',
                     path: api.url || api.path || ''
-                });
-                parentNode.children.push(apiNode);
-                parentNode.childrenEl.appendChild(apiNode.el);
+                }));
             }
         }
 
@@ -3667,35 +4228,46 @@ var MAGIC_EDITOR_CONFIG = {
             if (!group) {
                 return;
             }
-            var groupNode = makeNode('group', {
+            var groupNode = attachNode(parentNode, makeNode('group', {
                 depth: parentNode.depth + 1,
                 parent: parentNode,
                 group: group,
                 hay: lowerHay([group.name, group.path || '']),
                 labelText: group.name || ''
-            });
-            parentNode.children.push(groupNode);
-            parentNode.childrenEl.appendChild(groupNode.el);
-            appendApiNodes(groupNode, group.apis);
+            }));
+            // 与左侧资源树排序一致：子分组（文件夹）在前，分组内接口在后
             if (group.children) {
                 for (var i = 0; i < group.children.length; i++) {
                     appendGroupNode(groupNode, group.children[i]);
                 }
             }
+            appendApiNodes(groupNode, group.apis);
         }
 
-        // 根节点「接口」（与编辑器导出弹窗的 api-root 一致），下挂节点接口与分组树
-        var rootNode = makeNode('root', { depth: 0, parent: null, labelText: '接口' });
-        appendApiNodes(rootNode, tree.rootApis);
+        // 虚拟根节点：不渲染原生弹窗的「接口」根层，也不创建 DOM，仅作为顶层分组与根级接口的挂载容器；
+        // 顶层顺序与左侧资源树一致：分组在前、接口在后
+        var rootNode = {
+            kind: 'root',
+            depth: -1,
+            parent: null,
+            hay: '',
+            children: [],
+            el: null,
+            row: null,
+            childrenEl: null,
+            arrow: null,
+            ctrl: null
+        };
         if (tree.groups) {
             for (var gi = 0; gi < tree.groups.length; gi++) {
                 appendGroupNode(rootNode, tree.groups[gi]);
             }
         }
+        appendApiNodes(rootNode, tree.rootApis);
         var treeEl = document.createElement('ul');
         treeEl.className = 'mg-doc-tree';
-        if (rootNode.children.length > 0) {
-            treeEl.appendChild(rootNode.el);
+        for (var ci = 0; ci < rootNode.children.length; ci++) {
+            treeEl.appendChild(rootNode.children[ci].el);
         }
         list.appendChild(treeEl);
         if (rootNode.children.length === 0) {
@@ -3740,7 +4312,9 @@ var MAGIC_EDITOR_CONFIG = {
                         show = true;
                     }
                 }
-                node.el.style.display = show ? '' : 'none';
+                if (node.el) {
+                    node.el.style.display = show ? '' : 'none';
+                }
                 return show;
             }
             var anyVisible = filterNode(rootNode, false);
@@ -3749,6 +4323,66 @@ var MAGIC_EDITOR_CONFIG = {
         }
         searchInput.oninput = applyFilter;
         applyFilter();
+
+        // 递归刷新整棵树勾选状态（先子后父），selectedGroups 由 refreshNodeState 自动维护
+        function refreshTreeStates(node) {
+            if (node.kind === 'api') {
+                refreshNodeState(node);
+                return;
+            }
+            for (var i = 0; i < node.children.length; i++) {
+                refreshTreeStates(node.children[i]);
+            }
+            refreshNodeState(node);
+        }
+
+        // 按最近 days 天内修改时间自动勾选接口：清空现有勾选后重新应用
+        function autoSelectRecent(days) {
+            var threshold = Date.now() - days * 24 * 60 * 60 * 1000;
+            selectedIds = {};
+            selectedGroups = {};
+            var apiNodes = collectApiNodes(rootNode, []);
+            var matched = 0;
+            for (var i = 0; i < apiNodes.length; i++) {
+                var api = apiNodes[i].api || {};
+                var updateTime = Number(api.updateTime || 0);
+                if (updateTime > 0 && updateTime >= threshold) {
+                    selectedIds[api.id] = true;
+                    matched++;
+                }
+            }
+            refreshTreeStates(rootNode);
+            autoTip.textContent = matched > 0
+                ? '已自动勾选最近 ' + days + ' 天内修改的 ' + matched + ' 个接口'
+                : '最近 ' + days + ' 天内没有修改的接口';
+        }
+
+        var autoDays = 7;
+        function applyAutoDays() {
+            var raw = autoDaysInput.value == null ? '' : String(autoDaysInput.value).replace(/^\s+|\s+$/g, '');
+            var days = parseInt(raw, 10);
+            if (!days || days < 1) {
+                showToast('请输入大于 0 的天数', true);
+                autoDaysInput.value = String(autoDays);
+                autoDaysInput.focus();
+                return;
+            }
+            if (days > 3650) {
+                days = 3650;
+                autoDaysInput.value = '3650';
+            }
+            autoDays = days;
+            autoSelectRecent(days);
+        }
+        autoDaysInput.onchange = applyAutoDays;
+        autoDaysInput.onkeydown = function (e) {
+            if (e.key === 'Enter' || e.keyCode === 13) {
+                applyAutoDays();
+            }
+        };
+        autoApplyBtn.onclick = applyAutoDays;
+        // 打开面板时默认勾选最近 7 天内修改的接口
+        autoSelectRecent(autoDays);
 
         var footer = document.createElement('div');
         footer.className = 'mg-doc-footer';
@@ -4731,6 +5365,11 @@ var MAGIC_EDITOR_CONFIG = {
                 return;
             }
             if (data && data.code === 409) {
+                if (info.status === 'CONFLICT' && info.conflict) {
+                    // 本地提交与远端更新存在合并冲突：打开冲突处理面板逐个解决
+                    handleMergeConflict(info.conflict, data.message);
+                    return;
+                }
                 // 本地有未提交编辑器内容且远程有变更：提示先处理本地修改
                 showAlertDialog('无法拉取', data.message || '本地有未提交修改且远端有新提交，请先处理本地修改');
                 return;
@@ -4780,6 +5419,12 @@ var MAGIC_EDITOR_CONFIG = {
         fetch(url, options).then(function (resp) {
             return resp.json();
         }).then(function (data) {
+            if (data && data.code === 409 && data.data && data.data.conflict) {
+                // 提交后拉取时与远端更新冲突：打开合并冲突处理面板
+                handleMergeConflict(data.data.conflict, data.message);
+                checkRemoteStatus(true);
+                return;
+            }
             showToast(data.message || '提交完成', data.code !== 200);
             if (data && data.code === 200) {
                 checkRemoteStatus(true);
@@ -4967,6 +5612,7 @@ var MAGIC_EDITOR_CONFIG = {
 
     function injectExportSearch(dialog) {
         exportMarkedEl = dialog;
+        ensureOverlayStyle();
         var body = dialog.querySelector('.magic-dialog-body') || dialog;
         var choose = dialog.querySelector('.magic-resource-choose');
         var wrap = document.createElement('div');
@@ -4989,6 +5635,8 @@ var MAGIC_EDITOR_CONFIG = {
         empty.style.cssText = 'display:none;padding:8px 4px;font-size:12px;color:var(--header-default-color,#909399)';
         wrap.appendChild(input);
         wrap.appendChild(empty);
+        // 按最近 N 天内修改时间自动勾选（默认 7 天，可修改天数后回车或点应用重新勾选）
+        wrap.appendChild(injectExportAutoPick(dialog));
         if (choose && choose.parentElement === body) {
             body.insertBefore(wrap, choose);
         } else {
@@ -5079,6 +5727,308 @@ var MAGIC_EDITOR_CONFIG = {
         if (empty) {
             empty.style.display = visible.length ? 'none' : '';
         }
+    }
+
+    // 导出弹窗自动勾选：按资源最后修改时间默认勾选最近 N 天内修改的文件
+    // （默认 7 天，可修改天数后回车/失焦/点"应用"重新勾选；数据来自编辑器同源 resource 接口）
+    function injectExportAutoPick(dialog) {
+        var bar = document.createElement('div');
+        bar.className = 'mg-doc-autopick';
+        bar.style.margin = '6px 0 2px 0';
+        var pre = document.createElement('span');
+        pre.textContent = '自动勾选最近';
+        var daysInput = document.createElement('input');
+        daysInput.type = 'number';
+        daysInput.min = '1';
+        daysInput.step = '1';
+        daysInput.value = '7';
+        daysInput.className = 'mg-doc-autopick-input';
+        daysInput.title = '输入天数后回车或点应用，按修改时间重新勾选';
+        var post = document.createElement('span');
+        post.textContent = '天内修改的文件';
+        var applyBtn = document.createElement('button');
+        applyBtn.type = 'button';
+        applyBtn.className = 'mg-doc-btn';
+        applyBtn.textContent = '应用';
+        applyBtn.title = '按输入的天数重新自动勾选（会覆盖当前勾选）';
+        var tipEl = document.createElement('span');
+        tipEl.className = 'mg-doc-autopick-tip';
+        bar.appendChild(pre);
+        bar.appendChild(daysInput);
+        bar.appendChild(post);
+        bar.appendChild(applyBtn);
+        bar.appendChild(tipEl);
+
+        var currentDays = 7;
+        var metaList = null;    // 资源元数据（name/path/method/updateTime），加载成功后缓存
+        var serverTime = 0;     // resource 响应时间（毫秒）：作为"最近 N 天"基准，避免本机时钟偏差
+        var metaPromise = null; // 资源元数据加载中时共享同一请求
+        var runSeq = 0;         // 执行序号：连续调整天数或弹窗关闭时丢弃过期回调
+
+        function setTip(text) {
+            tipEl.textContent = text || '';
+        }
+
+        function loadResourceMeta() {
+            if (!metaPromise) {
+                metaPromise = fetch('resource', {
+                    method: 'POST',
+                    headers: { 'Magic-Token': getMagicToken() }
+                }).then(function (resp) {
+                    return resp.json();
+                }).then(function (res) {
+                    if (!res || !res.data) {
+                        throw new Error((res && res.message) ? res.message : '读取资源失败');
+                    }
+                    metaList = collectExportResourceMeta(res.data);
+                    serverTime = Number(res.timestamp || 0);
+                    return metaList;
+                });
+                metaPromise.catch(function () {
+                    // 失败后清空缓存，允许下次重试
+                    metaPromise = null;
+                });
+            }
+            return metaPromise;
+        }
+
+        function runAutoPick(days) {
+            var seq = ++runSeq;
+            setTip('正在自动勾选...');
+            loadResourceMeta().then(function () {
+                if (seq !== runSeq || !document.body.contains(dialog)) {
+                    return;
+                }
+                // 折叠分组的子节点不在 DOM 中：先展开全部分组再勾选
+                expandAllExportGroups(dialog, function () {
+                    if (seq !== runSeq || !document.body.contains(dialog)) {
+                        return;
+                    }
+                    var matched = applyExportAutoPick(dialog, metaList, serverTime, days);
+                    setTip(matched > 0
+                        ? '已自动勾选最近 ' + days + ' 天内修改的 ' + matched + ' 个文件'
+                        : '最近 ' + days + ' 天内没有修改的文件');
+                });
+            }).catch(function (err) {
+                if (seq !== runSeq || !document.body.contains(dialog)) {
+                    return;
+                }
+                setTip('');
+                showToast('读取修改时间失败：' + (err && err.message ? err.message : err), true);
+            });
+        }
+
+        function applyDays() {
+            var raw = daysInput.value == null ? '' : String(daysInput.value).replace(/^\s+|\s+$/g, '');
+            var days = parseInt(raw, 10);
+            if (!days || days < 1) {
+                showToast('请输入大于 0 的天数', true);
+                daysInput.value = String(currentDays);
+                daysInput.focus();
+                return;
+            }
+            if (days > 3650) {
+                days = 3650;
+                daysInput.value = '3650';
+            }
+            currentDays = days;
+            runAutoPick(days);
+        }
+        daysInput.onchange = applyDays;
+        daysInput.onkeydown = function (e) {
+            if (e.key === 'Enter' || e.keyCode === 13) {
+                applyDays();
+            }
+        };
+        applyBtn.onclick = applyDays;
+        // 打开弹窗时默认勾选最近 7 天内修改的文件
+        runAutoPick(currentDays);
+
+        return bar;
+    }
+
+    // 从 resource 接口响应（{type: {node, children}}）收集文件节点元数据：
+    // 带 parentId 的为分组节点（递归子节点），文件节点需 id 非空（编辑器资源树会过滤掉无 id 的数据源节点）
+    function collectExportResourceMeta(data) {
+        var list = [];
+        function walk(nodes, type) {
+            if (!nodes || !nodes.length) {
+                return;
+            }
+            for (var i = 0; i < nodes.length; i++) {
+                var tn = nodes[i] || {};
+                var node = tn.node || {};
+                if (node.parentId !== undefined) {
+                    walk(tn.children, type);
+                } else if (node.id) {
+                    list.push({
+                        id: node.id,
+                        type: type,
+                        name: node.name == null ? '' : String(node.name),
+                        path: node.path == null ? '' : String(node.path),
+                        method: node.method == null ? '' : String(node.method),
+                        updateTime: Number(node.updateTime || 0)
+                    });
+                }
+            }
+        }
+        for (var type in data) {
+            if (Object.prototype.hasOwnProperty.call(data, type) && data[type]) {
+                walk(data[type].children, type);
+            }
+        }
+        return list;
+    }
+
+    // 展开导出弹窗内所有折叠分组（原生树折叠时不渲染子节点），全部展开后回调
+    function expandAllExportGroups(dialog, callback) {
+        var rounds = 0;
+        function step() {
+            if (!document.body.contains(dialog)) {
+                return;
+            }
+            var arrows = dialog.querySelectorAll('.magic-tree-item .magic-icon-arrow-right');
+            if (arrows.length === 0 || rounds >= 50) {
+                callback();
+                return;
+            }
+            rounds++;
+            for (var i = 0; i < arrows.length; i++) {
+                var svgEl = arrows[i].parentElement || arrows[i];
+                svgEl.dispatchEvent(new MouseEvent('click', { bubbles: false, cancelable: true }));
+            }
+            // 展开由 Vue 异步重渲染：等待 DOM 更新后再处理下一层折叠分组
+            setTimeout(step, 40);
+        }
+        step();
+    }
+
+    // 读取导出弹窗内文件行（跳过带折叠箭头的分组行）：名称、路径、方法图标文字与勾选框
+    function collectExportFileRows(dialog) {
+        var rows = [];
+        var items = dialog.querySelectorAll('.magic-tree li');
+        for (var i = 0; i < items.length; i++) {
+            var li = items[i];
+            var rowEl = null;
+            for (var k = 0; k < li.children.length; k++) {
+                var ch = li.children[k];
+                if (ch.classList && ch.classList.contains('magic-tree-item')) {
+                    rowEl = ch;
+                    break;
+                }
+            }
+            if (!rowEl) {
+                continue;
+            }
+            // 含展开/折叠箭头的行为分组行，只处理文件行
+            if (rowEl.querySelector('.magic-icon-arrow-right, .magic-icon-arrow-bottom')) {
+                continue;
+            }
+            var nameEl = null;
+            var labels = rowEl.querySelectorAll('label');
+            for (var l = 0; l < labels.length; l++) {
+                if (labels[l].closest && labels[l].closest('.magic-checkbox')) {
+                    continue;
+                }
+                nameEl = labels[l];
+                break;
+            }
+            var pathEl = null;
+            var spans = rowEl.querySelectorAll('span');
+            for (var s = 0; s < spans.length; s++) {
+                if (spans[s].closest && spans[s].closest('.magic-checkbox')) {
+                    continue;
+                }
+                pathEl = spans[s];
+                break;
+            }
+            var methodEl = rowEl.querySelector('svg text');
+            var input = rowEl.querySelector('.magic-checkbox input[type="checkbox"]');
+            rows.push({
+                name: nameEl ? (nameEl.textContent || '') : '',
+                pathText: pathEl ? (pathEl.textContent || '') : '',
+                method: methodEl ? (methodEl.textContent || '') : '',
+                input: input
+            });
+        }
+        return rows;
+    }
+
+    // 归一化路径：去掉两侧括号与首尾空白、首尾斜杠，用于与 DOM 显示文本比较
+    function normalizeExportPath(value) {
+        var s = value == null ? '' : String(value).replace(/^\s+|\s+$/g, '');
+        if (s.length >= 2 && s.charAt(0) === '(' && s.charAt(s.length - 1) === ')') {
+            s = s.substring(1, s.length - 1).replace(/^\s+|\s+$/g, '');
+        }
+        s = s.replace(/^\/+/, '').replace(/\/+$/, '');
+        return s;
+    }
+
+    // 归一化方法：编辑器方法图标把 DELETE 绘制为 DEL
+    function normalizeExportMethod(value) {
+        var s = value == null ? '' : String(value).replace(/^\s+|\s+$/g, '').toUpperCase();
+        return s === 'DEL' ? 'DELETE' : s;
+    }
+
+    function isApiMethod(value) {
+        return value === 'GET' || value === 'POST' || value === 'PUT' || value === 'DELETE'
+            || value === 'PATCH' || value === 'HEAD' || value === 'OPTIONS';
+    }
+
+    // 按名称 + 路径 + 方法把 DOM 行匹配到资源元数据：
+    // 接口方法行（GET/POST/DEL/PUT 文字图标）必须方法一致；Fn 图标行只匹配函数资源；
+    // 其余非接口方法行（无方法文字图标的任务等）按名称 + 路径匹配
+    function matchExportMeta(row, list) {
+        var rowName = (row.name || '').replace(/^\s+|\s+$/g, '');
+        var rowPath = normalizeExportPath(row.pathText);
+        var rowMethod = normalizeExportMethod(row.method);
+        var rowIsApi = isApiMethod(rowMethod);
+        for (var i = 0; i < list.length; i++) {
+            var meta = list[i];
+            if ((meta.name || '').replace(/^\s+|\s+$/g, '') !== rowName) {
+                continue;
+            }
+            if (normalizeExportPath(meta.path) !== rowPath) {
+                continue;
+            }
+            if (rowIsApi) {
+                // 同名同路径不同方法的接口互不混淆
+                if (normalizeExportMethod(meta.method) === rowMethod) {
+                    return meta;
+                }
+                continue;
+            }
+            if (rowMethod === 'FN' && meta.type !== 'function') {
+                continue;
+            }
+            return meta;
+        }
+        return null;
+    }
+
+    // 清空导出弹窗当前勾选后，按最近 days 天内修改时间重新勾选文件（返回命中数量）
+    function applyExportAutoPick(dialog, metaList, serverTime, days) {
+        var base = serverTime > 0 ? serverTime : new Date().getTime();
+        var threshold = base - days * 24 * 60 * 60 * 1000;
+        var rows = collectExportFileRows(dialog);
+        // 先取消所有已勾选文件：原生 checkbox 的 change 会触发组件级联重算分组状态与导出值
+        for (var i = 0; i < rows.length; i++) {
+            if (rows[i].input && rows[i].input.checked) {
+                rows[i].input.click();
+            }
+        }
+        var matched = 0;
+        for (var j = 0; j < rows.length; j++) {
+            var meta = matchExportMeta(rows[j], metaList);
+            if (!meta || !meta.updateTime || meta.updateTime < threshold) {
+                continue;
+            }
+            if (rows[j].input && !rows[j].input.checked) {
+                rows[j].input.click();
+            }
+            matched++;
+        }
+        return matched;
     }
 
     // ===================== 启动 =====================
